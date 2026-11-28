@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -37,9 +37,11 @@ from .auth import AuthError, MyTPUAuth, ServerError
 from .client import MyTPUClient, MyTPUError
 from .const import (
     CONF_POWER_SERVICE,
+    CONF_RECORD_HOURLY,
     CONF_TOKEN_DATA,
     CONF_UPDATE_INTERVAL_HOURS,
     CONF_WATER_SERVICE,
+    DEFAULT_RECORD_HOURLY,
     DEFAULT_UPDATE_INTERVAL_HOURS,
     DOMAIN,
 )
@@ -48,6 +50,22 @@ from .models import Service, ServiceType
 _LOGGER = logging.getLogger(__name__)
 
 PLATFORMS: list[Platform] = [Platform.SENSOR]
+
+
+DEFAULT_INTERVAL_MINUTES = 15
+
+
+def _interval_minutes(reading: Any) -> int:
+    """Return the length in minutes of the interval a reading covers.
+
+    Taken from the API's ``intervalType`` (e.g. ``"15"``); falls back to 15
+    minutes when it is missing or not numeric.
+    """
+    try:
+        minutes = int(reading.interval_type)
+    except (TypeError, ValueError):
+        return DEFAULT_INTERVAL_MINUTES
+    return minutes if minutes > 0 else DEFAULT_INTERVAL_MINUTES
 
 
 def _service_from_config(config_json: str) -> Service:
@@ -84,14 +102,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
-    entry.async_on_unload(entry.add_update_listener(update_listener))
-
+    # No update listener: the options flow reloads the entry itself
+    # (OptionsFlowWithReload), so saving refreshed tokens to the entry does not
+    # trigger a reload.
     return True
-
-
-async def update_listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Handle options update."""
-    await hass.config_entries.async_reload(entry.entry_id)
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -126,6 +140,11 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         self.client = client
         self.config_entry = config_entry
+        # Changing options reloads the entry (TPUOptionsFlow), so this is read
+        # once per coordinator lifetime.
+        self.record_hourly: bool = config_entry.options.get(
+            CONF_RECORD_HOURLY, DEFAULT_RECORD_HOURLY
+        )
 
         # Parse service configs from JSON
         self.power_service: Service | None = None
@@ -164,108 +183,18 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
             data: dict[str, Any] = {}
 
-            # Fetch and import power usage statistics
             if self.power_service:
-                power_statistic_id = (
-                    f"{DOMAIN}:{self.power_service.service_type.value}_{self.power_service.meter_number}".replace(
-                        "-", "_"
-                    ).lower()
-                    + "_energy"
-                )
-                last_power_stats = await self.hass.async_add_executor_job(
-                    get_last_statistics, self.hass, 1, power_statistic_id, True, {"sum"}
-                )
-                last_power_stat_time: float | None = None
-                last_power_sum = 0.0
-                if power_statistic_id in last_power_stats:
-                    last_power_stat = last_power_stats[power_statistic_id][0]
-                    last_power_stat_time = last_power_stat.get("start")
-                    last_power_sum = float(last_power_stat.get("sum") or 0.0)
-
-                if self._needs_utc_migration(last_power_stat_time):
-                    _LOGGER.info("Migrating power statistics to local-time timestamps")
-                    (
-                        last_power_sum,
-                        last_power_stat_time,
-                    ) = await self._migrate_statistics(
-                        power_statistic_id, self.power_service, "energy"
-                    )
-
-                if last_power_stat_time:
-                    power_from_date = (
-                        datetime.fromtimestamp(last_power_stat_time, tz=UTC)
-                        + timedelta(days=1)
-                    ).replace(hour=0, minute=0, second=0, microsecond=0)
-                else:
-                    power_from_date = datetime.now(UTC) - timedelta(days=90)
-
-                power_readings = await self.client.get_usage(
-                    self.power_service, from_date=power_from_date
-                )
-                if power_readings:
-                    await self._import_statistics(
-                        self.power_service,
-                        power_readings,
-                        "energy",
-                        cumulative_sum=last_power_sum,
-                        last_stat_time=last_power_stat_time,
-                    )
-                    # Keep latest reading in data for sensor attributes
-                    latest = power_readings[-1]
+                latest = await self._fetch_statistics(self.power_service, "energy")
+                if latest:
                     data["power"] = {
                         "consumption": latest.consumption,
                         "date": latest.date,
                         "unit": latest.unit,
                     }
 
-            # Fetch and import water usage statistics
             if self.water_service:
-                water_statistic_id = (
-                    f"{DOMAIN}:{self.water_service.service_type.value}_{self.water_service.meter_number}".replace(
-                        "-", "_"
-                    ).lower()
-                    + "_water"
-                )
-                last_water_stats = await self.hass.async_add_executor_job(
-                    get_last_statistics, self.hass, 1, water_statistic_id, True, {"sum"}
-                )
-                last_water_stat_time: float | None = None
-                last_water_sum = 0.0
-                if water_statistic_id in last_water_stats:
-                    last_water_stat = last_water_stats[water_statistic_id][0]
-                    last_water_stat_time = last_water_stat.get("start")
-                    last_water_sum = float(last_water_stat.get("sum") or 0.0)
-
-                if self._needs_utc_migration(last_water_stat_time):
-                    _LOGGER.info("Migrating water statistics to local-time timestamps")
-                    (
-                        last_water_sum,
-                        last_water_stat_time,
-                    ) = await self._migrate_statistics(
-                        water_statistic_id, self.water_service, "water"
-                    )
-
-                if last_water_stat_time:
-                    water_from_date = (
-                        datetime.fromtimestamp(last_water_stat_time, tz=UTC)
-                        + timedelta(days=1)
-                    ).replace(hour=0, minute=0, second=0, microsecond=0)
-                else:
-                    water_from_date = datetime.now(UTC) - timedelta(days=90)
-
-                water_readings = await self.client.get_usage(
-                    self.water_service, from_date=water_from_date
-                )
-                if water_readings:
-                    await self._import_statistics(
-                        self.water_service,
-                        water_readings,
-                        "water",
-                        cumulative_sum=last_water_sum,
-                        last_stat_time=last_water_stat_time,
-                    )
-                    # Keep latest reading in data for sensor attributes
-                    latest = water_readings[-1]
+                latest = await self._fetch_statistics(self.water_service, "water")
+                if latest:
                     data["water"] = {
                         "consumption": latest.consumption,
                         "date": latest.date,
@@ -291,8 +220,211 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 f"Unexpected error communicating with TPU: {err}"
             ) from err
 
+    async def _fetch_statistics(self, service: Service, stat_type: str) -> Any | None:
+        """Fetch and import statistics using the configured recording mode."""
+        if self.record_hourly:
+            return await self._fetch_interval_statistics(service, stat_type)
+        return await self._fetch_daily_statistics(service, stat_type)
+
+    async def _get_last_records(self, statistic_id: str, count: int = 2) -> list[Any]:
+        """Return the last ``count`` recorded statistics, oldest first.
+
+        Each item is a recorder ``StatisticsRow`` (a dict with ``start`` and
+        ``sum`` keys).
+        """
+        stats = await self.hass.async_add_executor_job(
+            get_last_statistics, self.hass, count, statistic_id, True, {"sum"}
+        )
+        return sorted(stats.get(statistic_id, []), key=lambda s: s["start"])
+
+    async def _fetch_daily_statistics(
+        self, service: Service, stat_type: str
+    ) -> Any | None:
+        """Fetch and import one statistic per day (the non-hourly mode).
+
+        Resumes from the day after the last recorded statistic, or looks back
+        90 days when nothing has been recorded yet. Returns the latest daily
+        UsageReading fetched, or None if the API returned nothing.
+        """
+        statistic_id = self._statistic_id(service, stat_type)
+
+        records = await self._get_last_records(statistic_id)
+        last_stat_time: float | None = None
+        previous_stat_time: float | None = None
+        last_sum = 0.0
+        if records:
+            last_stat_time = records[-1].get("start")
+            last_sum = float(records[-1].get("sum") or 0.0)
+            if len(records) > 1:
+                previous_stat_time = records[-2].get("start")
+
+        if self._needs_utc_migration(last_stat_time, previous_stat_time):
+            _LOGGER.info("Migrating %s statistics to local-time timestamps", stat_type)
+            last_sum, last_stat_time = await self._migrate_statistics(
+                statistic_id, service, stat_type
+            )
+
+        if last_stat_time:
+            from_date = (
+                datetime.fromtimestamp(last_stat_time, tz=UTC) + timedelta(days=1)
+            ).replace(hour=0, minute=0, second=0, microsecond=0)
+        else:
+            from_date = datetime.now(UTC) - timedelta(days=90)
+
+        readings = await self.client.get_usage(service, from_date=from_date)
+        if not readings:
+            return None
+
+        await self._import_daily_statistics(
+            service,
+            readings,
+            stat_type,
+            cumulative_sum=last_sum,
+            last_stat_time=last_stat_time,
+        )
+        return readings[-1]
+
+    async def _fetch_interval_statistics(
+        self, service: Service, stat_type: str
+    ) -> Any | None:
+        """Fetch and import 15-minute interval statistics for a service.
+
+        On the first run (no stored statistics) this uses the daily rollup
+        endpoint to discover the earliest available date, then fetches
+        15-minute intervals day-by-day from that date through today.
+
+        On subsequent runs it resumes from the day of the newest recorded
+        statistic, fetching each day through today. The newest record is
+        deliberately re-imported (overwritten) rather than skipped: the running
+        sum is rebuilt from the record before it. That does two things:
+
+        * The newest hour may have been written from a partial hour of
+          readings; re-importing completes it.
+        * If the newest record is a daily total written in daily mode, it is
+          replaced by its hourly value and the rest of that day's hours follow,
+          so the day is not counted twice after switching to hourly mode.
+
+        Returns the most recent UsageReading imported, or None if nothing new
+        was fetched.
+        """
+        statistic_id = self._statistic_id(service, stat_type)
+
+        # Look up the last two recorded statistics (oldest first).
+        records = await self._get_last_records(statistic_id)
+        # Used to choose which day to resume from.
+        newest_stat_time: float | None = None
+        # Used as the "already recorded" cutoff and the running sum.
+        last_stat_time: float | None = None
+        cumulative_sum = 0.0
+        if records:
+            newest_stat_time = records[-1].get("start")
+            if len(records) > 1:
+                # Rewind one record so the newest one is overwritten.
+                last_stat_time = records[-2].get("start")
+                cumulative_sum = float(records[-2].get("sum") or 0.0)
+            else:
+                last_stat_time = newest_stat_time
+                cumulative_sum = float(records[-1].get("sum") or 0.0)
+
+        # Determine the first local calendar date we need to fetch.
+        today_local: date = datetime.now(dt_util.DEFAULT_TIME_ZONE).date()
+
+        if newest_stat_time is None:
+            # First run: use the daily rollup to find the earliest date available.
+            start_date = await self._earliest_available_date(service)
+            if start_date is None:
+                # No data at all yet — nothing to import.
+                return None
+            _LOGGER.info(
+                "First interval import for %s: fetching from %s",
+                statistic_id,
+                start_date,
+            )
+        else:
+            # Resume from the day of the newest record, not the rewound one:
+            # the previous record's own day is already fully recorded.
+            # _import_statistics skips anything at or before last_stat_time.
+            start_date = datetime.fromtimestamp(
+                newest_stat_time, tz=dt_util.DEFAULT_TIME_ZONE
+            ).date()
+
+            if start_date > today_local:
+                # Already up to date; nothing to do.
+                return None
+
+        # Fetch intervals day-by-day from start_date through today (inclusive).
+        all_readings = []
+        current = start_date
+        while current <= today_local:
+            day_dt = datetime(
+                current.year,
+                current.month,
+                current.day,
+                tzinfo=dt_util.DEFAULT_TIME_ZONE,
+            )
+            try:
+                readings = await self.client.get_daily_usage(service, day_dt)
+            except MyTPUError as err:
+                _LOGGER.warning(
+                    "Could not fetch interval data for %s on %s: %s",
+                    statistic_id,
+                    current,
+                    err,
+                )
+                readings = []
+
+            all_readings.extend(readings)
+            current += timedelta(days=1)
+
+        if not all_readings:
+            return None
+
+        last_imported = await self._import_statistics(
+            service,
+            all_readings,
+            stat_type,
+            cumulative_sum=cumulative_sum,
+            last_stat_time=last_stat_time,
+        )
+
+        return last_imported
+
+    async def _earliest_available_date(self, service: Service) -> date | None:
+        """Return the earliest calendar date available for interval import.
+
+        Caps the first-run lookback to 7 days — interval data older than that
+        is unlikely to be available from the MyTPU API, and a longer window
+        would issue one HTTP request per day in the fetch loop.  Returns None
+        if no readings are available.
+        """
+        from_date = datetime.now(UTC) - timedelta(days=7)
+        try:
+            readings = await self.client.get_usage(service, from_date=from_date)
+        except MyTPUError as err:
+            _LOGGER.warning("Could not fetch daily rollup for %s: %s", service, err)
+            return None
+
+        if not readings:
+            return None
+
+        # readings[0].date is UTC-aware; convert to local calendar date.
+        return readings[0].date.astimezone(dt_util.DEFAULT_TIME_ZONE).date()
+
+    @staticmethod
+    def _statistic_id(service: Service, stat_type: str) -> str:
+        """Return the statistic_id for a service and type."""
+        meter_id = f"{service.service_type.value}_{service.meter_number}".replace(
+            "-", "_"
+        ).lower()
+        return f"{DOMAIN}:{meter_id}_{stat_type}"
+
     async def _relogin_or_raise(self, original_err: Exception) -> None:
-        """Re-login using stored credentials, or raise ConfigEntryAuthFailed."""
+        """Re-login using stored credentials, or raise ConfigEntryAuthFailed.
+
+        The client session may be in an unusable state after a server error
+        during token refresh, so we close and reopen it before attempting a
+        full login with username/password.
+        """
         username = self.config_entry.data.get(CONF_USERNAME)
         password = self.config_entry.data.get(CONF_PASSWORD)
         if not username or not password:
@@ -304,6 +436,8 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             ) from original_err
         _LOGGER.info("Token refresh failed (server error), attempting re-login")
         try:
+            # Recycle the HTTP session so we start with a clean connection.
+            await self.client.close()
             await self.client.async_login(username, password)
             await self._save_token_data()
             _LOGGER.info("Re-login successful")
@@ -325,24 +459,36 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug("Token data unchanged, no save needed")
 
     @staticmethod
-    def _needs_utc_migration(last_stat_time: float | None) -> bool:
-        """Return True if the last statistic used the old UTC-midnight format.
+    def _needs_utc_migration(
+        last_stat_time: float | None, previous_stat_time: float | None = None
+    ) -> bool:
+        """Return True if the recorded statistics use the old UTC-midnight format.
 
         Old code stored every reading at 00:00 UTC. New code stores at local
         midnight converted to UTC (e.g. 08:00 UTC for PST). If the last
         recorded statistic is at exactly 00:00 UTC and the local timezone has
-        a non-zero UTC offset, the data was written by the old code.
+        a non-zero UTC offset, the data may have been written by the old code.
+
+        An hourly statistic can also land on 00:00 UTC, so when the record
+        before the last one is known it must be at 00:00 UTC too. Old-format
+        data has every record there; hourly data always has a record an hour
+        earlier.
         """
         if last_stat_time is None:
             return False
         last_utc = datetime.fromtimestamp(last_stat_time, tz=UTC)
         local_offset = last_utc.astimezone(dt_util.DEFAULT_TIME_ZONE).utcoffset()
-        return (
+        if not (
             local_offset is not None
             and local_offset != timedelta(0)
             and last_utc.hour == 0
             and last_utc.minute == 0
-        )
+        ):
+            return False
+        if previous_stat_time is None:
+            return True
+        previous_utc = datetime.fromtimestamp(previous_stat_time, tz=UTC)
+        return previous_utc.hour == 0 and previous_utc.minute == 0
 
     async def _migrate_statistics(
         self,
@@ -413,29 +559,13 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         last = corrected[-1]
         return float(last["sum"] or 0.0), last["start"].timestamp()
 
-    async def _import_statistics(
-        self,
-        service: Service,
-        readings: list,
-        stat_type: str,
-        *,
-        cumulative_sum: float = 0.0,
-        last_stat_time: float | None = None,
-    ) -> None:
-        """Import historical usage data as statistics."""
-        if not readings:
-            return
-
-        # Create statistic_id based on service
-        # Sanitize to avoid validation errors: lowercase and replace hyphens
-        meter_id = f"{service.service_type.value}_{service.meter_number}".replace(
-            "-", "_"
-        ).lower()
-        statistic_id = f"{DOMAIN}:{meter_id}_{stat_type}"
-
-        # Create metadata based on type
+    @staticmethod
+    def _build_metadata(
+        service: Service, stat_type: str, statistic_id: str
+    ) -> StatisticMetaData:
+        """Return recorder metadata for an energy or water statistic."""
         if stat_type == "energy":
-            metadata = StatisticMetaData(
+            return StatisticMetaData(
                 mean_type=StatisticMeanType.NONE,
                 has_sum=True,
                 name=f"TPU Energy {service.display_meter_number}",
@@ -444,29 +574,113 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 unit_class="energy",
                 unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
             )
-        else:  # water
-            metadata = StatisticMetaData(
-                mean_type=StatisticMeanType.NONE,
-                has_sum=True,
-                name=f"TPU Water {service.display_meter_number}",
-                source=DOMAIN,
-                statistic_id=statistic_id,
-                unit_class="volume",
-                unit_of_measurement=UnitOfVolume.CENTUM_CUBIC_FEET,
-            )
+        return StatisticMetaData(
+            mean_type=StatisticMeanType.NONE,
+            has_sum=True,
+            name=f"TPU Water {service.display_meter_number}",
+            source=DOMAIN,
+            statistic_id=statistic_id,
+            unit_class="volume",
+            unit_of_measurement=UnitOfVolume.CENTUM_CUBIC_FEET,
+        )
 
-        # Convert readings to StatisticData
+    async def _import_daily_statistics(
+        self,
+        service: Service,
+        readings: list,
+        stat_type: str,
+        *,
+        cumulative_sum: float = 0.0,
+        last_stat_time: float | None = None,
+    ) -> None:
+        """Import daily usage readings as one statistic per day."""
+        if not readings:
+            return
+
+        metadata = self._build_metadata(
+            service, stat_type, self._statistic_id(service, stat_type)
+        )
         statistics: list[StatisticData] = []
 
-        # If this is the first import (no previous statistics), add a baseline
-        # statistic with sum=0 just before the first reading. This ensures the
-        # Energy Dashboard correctly shows the first day's consumption instead
-        # of the cumulative total.
-        if cumulative_sum == 0.0 and readings:
-            # readings[0].date is already UTC-aware from models.py
-            first_reading_time = readings[0].date
-            # Subtract 1 day to get previous day at midnight (valid hour boundary)
-            baseline_time = first_reading_time - timedelta(days=1)
+        # On the first import add a zero-sum baseline one day before the first
+        # reading so the Energy Dashboard shows the first day's consumption
+        # instead of the cumulative total.
+        if cumulative_sum == 0.0:
+            statistics.append(
+                StatisticData(
+                    start=readings[0].date - timedelta(days=1),
+                    state=0.0,
+                    sum=0.0,
+                )
+            )
+
+        for reading in readings:
+            # reading.date is already UTC-aware (local midnight) from models.py
+            if last_stat_time and reading.date.timestamp() <= last_stat_time:
+                continue
+            cumulative_sum += reading.consumption
+            statistics.append(
+                StatisticData(
+                    start=reading.date,
+                    state=reading.consumption,
+                    sum=cumulative_sum,
+                )
+            )
+
+        if statistics:
+            async_add_external_statistics(self.hass, metadata, statistics)
+
+    async def _import_statistics(
+        self,
+        service: Service,
+        readings: list,
+        stat_type: str,
+        *,
+        cumulative_sum: float = 0.0,
+        last_stat_time: float | None = None,
+    ) -> Any | None:
+        """Import 15-minute readings as hourly long-term statistics.
+
+        Returns the last UsageReading that was actually written, or None if
+        all readings were already recorded (all skipped by the duplicate guard).
+        """
+        if not readings:
+            return None
+
+        metadata = self._build_metadata(
+            service, stat_type, self._statistic_id(service, stat_type)
+        )
+
+        statistics: list[StatisticData] = []
+        last_written_reading = None
+
+        # Aggregate 15-minute readings into hourly buckets.
+        # async_add_external_statistics requires timestamps at the top of the
+        # hour (minutes and seconds = 0); sub-hourly timestamps raise
+        # HomeAssistantError.
+        hourly_buckets: dict[datetime, tuple[float, Any]] = {}
+        for reading in readings:
+            # MyTPU labels each reading with the END of its interval (the first
+            # reading of a day is 00:15, the last is the next day's 00:00), so
+            # step back one interval to find the hour the usage belongs to.
+            interval_start = reading.date - timedelta(
+                minutes=_interval_minutes(reading)
+            )
+            hour_start = interval_start.replace(minute=0, second=0, microsecond=0)
+            # Skip readings whose hour bucket was already recorded.
+            if last_stat_time and hour_start.timestamp() <= last_stat_time:
+                continue
+            existing_kwh, _ = hourly_buckets.get(hour_start, (0.0, None))
+            hourly_buckets[hour_start] = (existing_kwh + reading.consumption, reading)
+
+        if not hourly_buckets:
+            return None
+
+        # On the very first import add a zero-sum baseline at the hour before
+        # the first bucket so the Energy Dashboard shows consumption correctly.
+        first_hour = min(hourly_buckets)
+        if cumulative_sum == 0.0:
+            baseline_time = first_hour - timedelta(hours=1)
             statistics.append(
                 StatisticData(
                     start=baseline_time,
@@ -475,26 +689,19 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             )
 
-        for reading in readings:
-            # reading.date is already UTC-aware from models.py
-            start_time = reading.date
-
-            # Skip if we've already imported this date
-            # Compare using Unix timestamps like opower does
-            if last_stat_time and start_time.timestamp() <= last_stat_time:
-                continue
-
-            # Add consumption to cumulative sum
-            cumulative_sum += reading.consumption
-
+        for hour_start in sorted(hourly_buckets):
+            hour_kwh, last_reading = hourly_buckets[hour_start]
+            cumulative_sum += hour_kwh
             statistics.append(
                 StatisticData(
-                    start=start_time,
-                    state=reading.consumption,
+                    start=hour_start,
+                    state=hour_kwh,
                     sum=cumulative_sum,
                 )
             )
+            last_written_reading = last_reading
 
-        # Import the statistics
         if statistics:
             async_add_external_statistics(self.hass, metadata, statistics)
+
+        return last_written_reading

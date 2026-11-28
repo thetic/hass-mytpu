@@ -51,7 +51,11 @@
       "init": {
         "title": "Configure Options",
         "data": {
-          "update_interval_hours": "Update Interval (hours)"
+          "update_interval_hours": "Update Interval (hours)",
+          "record_hourly": "Record Hourly"
+        },
+        "data_description": {
+          "record_hourly": "When enabled, 15-minute readings are fetched and recorded as hourly statistics. When disabled, only daily totals are recorded."
         }
       }
     }

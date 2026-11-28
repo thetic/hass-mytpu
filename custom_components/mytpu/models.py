@@ -17,7 +17,14 @@ class ServiceType(Enum):
 
 @dataclass
 class UsageReading:
-    """A single usage reading from the meter."""
+    """A single usage reading from the meter.
+
+    For daily (monthly-rollup) readings, ``date`` is set to local midnight
+    converted to UTC, matching the Energy Dashboard's expectations.
+
+    For interval (15-minute) readings, ``date`` is the exact interval
+    timestamp in UTC.
+    """
 
     date: datetime
     consumption: float
@@ -25,10 +32,16 @@ class UsageReading:
     high_temp: float | None = None
     low_temp: float | None = None
     demand_peak_time: datetime | None = None
+    # Interval-reading extras (None for daily readings)
+    kvarh: float | None = None
+    interval_type: str | None = None
 
     @classmethod
     def from_api_response(cls, data: dict) -> "UsageReading":
-        """Create a UsageReading from API response data."""
+        """Create a UsageReading from a daily (monthly-rollup) API response.
+
+        Expects ``usageDate`` in ``"YYYY-MM-DD"`` format.
+        """
         peak_time = None
         if data.get("demandPeakTime"):
             with contextlib.suppress(ValueError, TypeError):
@@ -49,6 +62,41 @@ class UsageReading:
             high_temp=data.get("usageHighTemp"),
             low_temp=data.get("usageLowTemp"),
             demand_peak_time=peak_time,
+        )
+
+    @classmethod
+    def from_interval_response(cls, data: dict) -> "UsageReading":
+        """Create a UsageReading from a 15-minute interval API response.
+
+        Expects ``usageDate`` in ``"YYYY-MM-DD HH:MM"`` format (local time).
+        The timestamp is treated as local (Pacific) and converted to UTC.
+        """
+        peak_time = None
+        if data.get("demandPeakTime"):
+            with contextlib.suppress(ValueError, TypeError):
+                peak_time = datetime.strptime(data["demandPeakTime"], "%Y-%m-%d %H:%M")
+
+        # usageDate for interval readings includes the time component.
+        local_dt = datetime.strptime(data["usageDate"], "%Y-%m-%d %H:%M").replace(
+            tzinfo=dt_util.DEFAULT_TIME_ZONE
+        )
+        utc_dt = dt_util.as_utc(local_dt)
+
+        kvarh: float | None = None
+        raw_kvarh = data.get("kVArh")
+        if raw_kvarh is not None:
+            with contextlib.suppress(ValueError, TypeError):
+                kvarh = float(raw_kvarh)
+
+        return cls(
+            date=utc_dt,
+            consumption=data.get("usageConsumptionValue", 0.0),
+            unit=data.get("uom", ""),
+            high_temp=data.get("usageHighTemp"),
+            low_temp=data.get("usageLowTemp"),
+            demand_peak_time=peak_time,
+            kvarh=kvarh,
+            interval_type=data.get("intervalType"),
         )
 
 

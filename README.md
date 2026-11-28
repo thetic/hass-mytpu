@@ -14,6 +14,7 @@ A Home Assistant custom component for tracking energy and water usage from [Taco
 
 - Track daily electricity consumption (kWh)
 - Track daily water consumption (CCF)
+- Optional hourly statistics built from MyTPU's 15-minute readings (see [Record Hourly](#record-hourly))
 - Compatible with Home Assistant's Energy Dashboard
 - Automatic hourly updates
 
@@ -46,14 +47,50 @@ A Home Assistant custom component for tracking energy and water usage from [Taco
 4. Enter your MyTPU username and password
 5. Select which meters to track (the integration will automatically discover all available meters on your account)
 
+## Options
+
+After setup, open **Settings** → **Devices & Services**, select the integration, and click **Configure**.
+
+| Option                  | Default | Description                                                                        |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------- |
+| Update Interval (hours) | 1       | How often the integration checks MyTPU for new data.                               |
+| Record Hourly           | Off     | Record hourly statistics from 15-minute readings instead of one statistic per day. |
+
+Changing an option reloads the integration automatically.
+
+### Record Hourly
+
+**Off (default).** The integration records one statistic per day. On the first run it looks back up to 90 days, and after that it picks up each new day as MyTPU publishes it.
+
+**On.** The integration fetches MyTPU's 15-minute readings and records them as hourly statistics, so the Energy Dashboard can show usage by hour.
+
+- MyTPU labels each reading with the _end_ of its 15-minute interval (the first reading of a day is 00:15 and the last is the next day's 00:00). Readings are grouped by the interval they cover, so the 00:15, 00:30, 00:45, and 01:00 readings make up the 00:00–01:00 hour.
+- On the first run it backfills up to 7 days, fetching one day at a time. After that it fetches from the day of the most recent statistic through today.
+- The most recent hour is re-recorded on every update. An hour recorded part-way through is completed on the next update instead of staying low.
+- Home Assistant only accepts external statistics on the hour, which is why 15-minute readings are summed into hourly values rather than recorded individually.
+
+> [!NOTE]
+> Hourly recording uses the same endpoint for electricity and water, and has been checked with both. If a meter does not report interval data, leave Record Hourly off.
+
+#### Switching modes
+
+Both modes write to the same statistics, so changing the option on an existing install mixes daily and hourly values in one history.
+
+- **Daily → hourly:** the last daily statistic is replaced by that day's hourly values, so the day is not counted twice. Earlier history stays daily.
+- **Hourly → daily:** the rest of the last hourly day is skipped, so that one day is under-counted.
+
+For a clean history, delete the meter's statistics in **Developer Tools** → **Statistics** before switching, and let the integration backfill. Backfill is limited to 90 days in daily mode and 7 days in hourly mode.
+
 ## Sensors
 
 This integration creates the following sensors:
 
-| Sensor             | Description             | Unit | Device Class |
-| ------------------ | ----------------------- | ---- | ------------ |
-| Energy Consumption | Daily electricity usage | kWh  | energy       |
-| Water Consumption  | Daily water usage       | CCF  | water        |
+| Sensor             | Description                | Unit | Device Class |
+| ------------------ | -------------------------- | ---- | ------------ |
+| Energy Consumption | Latest electricity reading | kWh  | energy       |
+| Water Consumption  | Latest water reading       | CCF  | water        |
+
+With Record Hourly off, a sensor shows the latest daily total. With it on, a sensor shows the latest 15-minute reading, which is not a daily or hourly total. The `last_reading_date` attribute shows when that reading was taken.
 
 Historical data and cumulative totals are tracked using Home Assistant's [statistics](https://www.home-assistant.io/integrations/statistics/) system for proper [Energy Dashboard](https://www.home-assistant.io/docs/energy/) integration.
 

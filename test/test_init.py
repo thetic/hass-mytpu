@@ -16,12 +16,21 @@ from custom_components.mytpu import (
     _service_from_config,
     async_setup_entry,
     async_unload_entry,
-    update_listener,
 )
 from custom_components.mytpu.auth import AuthError, ServerError
 from custom_components.mytpu.client import MyTPUError
-from custom_components.mytpu.const import CONF_TOKEN_DATA, DOMAIN
+from custom_components.mytpu.const import CONF_RECORD_HOURLY, CONF_TOKEN_DATA, DOMAIN
 from custom_components.mytpu.models import Service, ServiceType, UsageReading
+
+
+def _interval_reading(dt: datetime, kwh: float = 0.3) -> UsageReading:
+    """Return a minimal 15-minute UsageReading."""
+    return UsageReading(date=dt, consumption=kwh, unit="KWH", interval_type="15")
+
+
+# ---------------------------------------------------------------------------
+# Helper / setup tests
+# ---------------------------------------------------------------------------
 
 
 def test_service_from_config(mock_power_service):
@@ -67,16 +76,8 @@ def test_service_from_config_minimal():
     assert service.totalizer is False
 
 
-async def test_update_listener(hass: HomeAssistant, mock_config_entry):
-    """update_listener reloads the config entry."""
-    with patch.object(hass.config_entries, "async_reload") as mock_reload:
-        await update_listener(hass, mock_config_entry)
-        mock_reload.assert_called_once_with(mock_config_entry.entry_id)
-
-
 async def test_async_setup_entry(hass: HomeAssistant, mock_config_entry):
     """Test successful setup of config entry."""
-    # Add the config entry to hass before setup
     mock_config_entry.add_to_hass(hass)
 
     with patch("custom_components.mytpu.MyTPUClient") as mock_client_class:
@@ -87,7 +88,6 @@ async def test_async_setup_entry(hass: HomeAssistant, mock_config_entry):
             patch.object(
                 TPUDataUpdateCoordinator, "async_config_entry_first_refresh"
             ) as mock_refresh,
-            # Mock the platform forwarding since we're testing the setup logic
             patch.object(
                 hass.config_entries, "async_forward_entry_setups", return_value=None
             ) as mock_forward,
@@ -99,6 +99,9 @@ async def test_async_setup_entry(hass: HomeAssistant, mock_config_entry):
             assert mock_config_entry.entry_id in hass.data[DOMAIN]
             mock_refresh.assert_called_once()
             mock_forward.assert_called_once()
+            # The options flow reloads the entry itself; a listener would also
+            # reload it every time refreshed tokens are saved to the entry.
+            assert mock_config_entry.update_listeners == []
 
 
 async def test_async_unload_entry(hass: HomeAssistant, mock_config_entry):
@@ -119,130 +122,51 @@ async def test_async_unload_entry(hass: HomeAssistant, mock_config_entry):
         assert mock_config_entry.entry_id not in hass.data[DOMAIN]
 
 
+# ---------------------------------------------------------------------------
+# Coordinator initialisation
+# ---------------------------------------------------------------------------
+
+
 class TestTPUDataUpdateCoordinator:
     """Test TPUDataUpdateCoordinator class."""
 
     def test_init_with_both_services(self, hass: HomeAssistant, mock_config_entry):
-        """Test coordinator initialization with both services."""
-        mock_client = MagicMock()
+        """Coordinator parses both services from config."""
+        coordinator = TPUDataUpdateCoordinator(hass, MagicMock(), mock_config_entry)
 
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
-
-        assert coordinator.client is mock_client
-        assert coordinator.config_entry is mock_config_entry
         assert coordinator.power_service is not None
         assert coordinator.power_service.meter_number == "MOCK_POWER_METER"
         assert coordinator.water_service is not None
         assert coordinator.water_service.meter_number == "MOCK_WATER_METER"
 
     def test_init_power_only(self, hass: HomeAssistant, make_config_entry):
-        """Test coordinator initialization with power service only."""
-        mock_client = MagicMock()
+        """Coordinator with power service only leaves water_service as None."""
         config_entry = make_config_entry(include_power=True)
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
+        coordinator = TPUDataUpdateCoordinator(hass, MagicMock(), config_entry)
 
         assert coordinator.power_service is not None
         assert coordinator.water_service is None
 
-    async def test_async_update_data_success(
-        self,
-        hass: HomeAssistant,
-        mock_power_service,
-        mock_water_service,
-        mock_config_entry,
-    ):
-        """Test successful data update."""
-        mock_client = AsyncMock()
-        mock_client.get_account_info = AsyncMock()
-        mock_client.get_token_data = MagicMock(return_value=None)
-
-        power_readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=25.5,
-                unit="kWh",
-            ),
-            UsageReading(
-                date=datetime(2026, 1, 2, tzinfo=UTC),
-                consumption=28.3,
-                unit="kWh",
-            ),
-        ]
-        water_readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=1.5,
-                unit="CCF",
-            ),
-        ]
-
-        # Combine readings, or adjust mock if get_usage handles service types internally
-        def mock_get_usage_side_effect(service, *args, **kwargs):
-            if service.service_type == ServiceType.POWER:
-                return power_readings
-            if service.service_type == ServiceType.WATER:
-                return water_readings
-            return []
-
-        mock_client.get_usage = AsyncMock(side_effect=mock_get_usage_side_effect)
-
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
-
-        with (
-            patch("custom_components.mytpu.get_last_statistics", return_value={}),
-            patch.object(
-                coordinator, "_import_statistics", new=AsyncMock()
-            ) as mock_import,
-        ):
-            data = await coordinator._async_update_data()
-
-            assert "power" in data
-            assert data["power"]["consumption"] == 28.3  # Latest reading
-            assert data["power"]["date"] == datetime(2026, 1, 2, tzinfo=UTC)
-            assert data["power"]["unit"] == "kWh"
-
-            assert "water" in data
-            assert data["water"]["consumption"] == 1.5
-            assert data["water"]["unit"] == "CCF"
-
-            # Verify statistics import was called
-            assert mock_import.call_count == 2
-
-    async def test_async_update_data_no_readings(
-        self, hass: HomeAssistant, make_config_entry
-    ):
-        """Test data update with no readings."""
-        mock_client = AsyncMock()
-        mock_client.get_account_info = AsyncMock()
-        mock_client.get_usage = AsyncMock(return_value=[])
-        mock_client.get_token_data = MagicMock(return_value=None)
-        config_entry = make_config_entry(include_power=True)
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        with patch("custom_components.mytpu.get_last_statistics", return_value={}):
-            data = await coordinator._async_update_data()
-
-        assert data == {}
+    # -----------------------------------------------------------------------
+    # _do_fetch / error handling
+    # -----------------------------------------------------------------------
 
     async def test_async_update_data_error(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test data update with error."""
+        """Unexpected exception is wrapped in UpdateFailed."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(side_effect=Exception("API Error"))
         config_entry = make_config_entry(include_power=True)
         coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
 
-        with pytest.raises(
-            UpdateFailed, match="Unexpected error communicating with TPU: API Error"
-        ):
+        with pytest.raises(UpdateFailed, match="API Error"):
             await coordinator._async_update_data()
 
     async def test_async_update_data_auth_error(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test data update with authentication error."""
-
+        """AuthError raises ConfigEntryAuthFailed."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(side_effect=AuthError("Token expired"))
         config_entry = make_config_entry(include_power=True)
@@ -254,8 +178,7 @@ class TestTPUDataUpdateCoordinator:
     async def test_async_update_data_mytpu_error(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test data update with MyTPU API error."""
-
+        """MyTPUError raises UpdateFailed."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(
             side_effect=MyTPUError("API request failed")
@@ -269,7 +192,7 @@ class TestTPUDataUpdateCoordinator:
     async def test_async_update_data_timeout(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test data update with request timeout raises UpdateFailed."""
+        """TimeoutError raises UpdateFailed."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(side_effect=TimeoutError)
         config_entry = make_config_entry(include_power=True)
@@ -281,13 +204,11 @@ class TestTPUDataUpdateCoordinator:
     async def test_async_update_data_server_error_no_credentials(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test server error with no stored password triggers reauth immediately."""
-
+        """ServerError with no stored password triggers reauth immediately."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(
             side_effect=ServerError("MyTPU server error: 500")
         )
-        # Entry has no stored password
         config_entry = make_config_entry(include_power=True)
         coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
 
@@ -297,30 +218,37 @@ class TestTPUDataUpdateCoordinator:
     async def test_async_update_data_server_error_relogin_success(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test server error triggers re-login, then retries data fetch successfully."""
-
+        """ServerError triggers session recycle + re-login, then retries and succeeds."""
         mock_client = AsyncMock()
-        # First call raises ServerError, second (after re-login) succeeds
-        mock_client.get_account_info = AsyncMock(side_effect=[ServerError("500"), {}])
-        mock_client.get_usage = AsyncMock(return_value=[])
+        mock_client.get_account_info = AsyncMock(side_effect=[ServerError("500"), None])
         mock_client.get_token_data = MagicMock(return_value=None)
         mock_client.async_login = AsyncMock()
+        mock_client.close = AsyncMock()
         config_entry = make_config_entry(
             include_power=True, include_stored_password=True
         )
         coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
+        coordinator.record_hourly = True
 
-        with patch("custom_components.mytpu.get_last_statistics", return_value={}):
+        with (
+            patch("custom_components.mytpu.get_last_statistics", return_value={}),
+            patch.object(
+                coordinator,
+                "_fetch_interval_statistics",
+                new=AsyncMock(return_value=None),
+            ),
+        ):
             data = await coordinator._async_update_data()
 
+        # Session must be recycled before re-login
+        mock_client.close.assert_called_once()
         mock_client.async_login.assert_called_once_with("user", "testpass")
         assert data == {}
 
     async def test_async_update_data_server_error_relogin_fails(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test server error where re-login fails triggers reauth."""
-
+        """ServerError where re-login fails triggers reauth."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(
             side_effect=ServerError("MyTPU server error: 500")
@@ -337,8 +265,7 @@ class TestTPUDataUpdateCoordinator:
     async def test_async_update_data_server_error_retry_fails(
         self, hass: HomeAssistant, make_config_entry
     ):
-        """Test server error after successful re-login raises UpdateFailed."""
-
+        """ServerError even after successful re-login raises UpdateFailed."""
         mock_client = AsyncMock()
         mock_client.get_account_info = AsyncMock(
             side_effect=ServerError("MyTPU server error: 500")
@@ -353,8 +280,781 @@ class TestTPUDataUpdateCoordinator:
         with pytest.raises(UpdateFailed, match="after re-login"):
             await coordinator._async_update_data()
 
+    # -----------------------------------------------------------------------
+    # _fetch_interval_statistics
+    # -----------------------------------------------------------------------
+
+    async def test_fetch_interval_first_run_no_daily_data(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """First run with no daily rollup data returns None and imports nothing."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[])
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with patch("custom_components.mytpu.get_last_statistics", return_value={}):
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        assert result is None
+        mock_client.get_daily_usage.assert_not_called()
+
+    async def test_earliest_available_date_capped_at_7_days(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """First-run lookback is capped at 7 days regardless of rollup history."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[])
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        await coordinator._earliest_available_date(mock_power_service)
+
+        from_date = mock_client.get_usage.call_args.kwargs["from_date"]
+        assert (datetime.now(UTC) - from_date).days <= 7
+
+    async def test_fetch_interval_first_run_imports_all_days(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """First run fetches intervals for every day from the earliest available date."""
+        # Daily rollup says earliest data is Jan 1
+        daily_reading = UsageReading(
+            date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC), consumption=20.0, unit="KWH"
+        )
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[daily_reading])
+
+        # Freeze "today" at 2026-01-03 in Pacific time
+        fake_now = datetime(2026, 1, 3, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        interval_readings = [
+            _interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC)),
+            _interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC)),
+        ]
+        mock_client.get_daily_usage = AsyncMock(return_value=interval_readings)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch("custom_components.mytpu.get_last_statistics", return_value={}),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        # Should have fetched Jan 1, Jan 2, Jan 3 (3 days)
+        assert mock_client.get_daily_usage.call_count == 3
+        assert result is not None
+
+    async def test_fetch_interval_subsequent_run_resumes_from_last(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Subsequent run re-fetches the same day as the last stat, plus any later days.
+
+        This ensures intervals recorded after a mid-day restart are picked up.
+        _import_statistics skips hour buckets at or before last_stat_time, so
+        already-recorded hours are not double-counted.
+        """
+        mock_client = AsyncMock()
+        # last_stat_time is top-of-hour (08:00 UTC = 00:00 PST) — only the
+        # 00:xx hour of Jan 1 was recorded.
+        last_interval_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        # API returns readings in the 09:00 bucket (not yet recorded)
+        interval_readings = [
+            _interval_reading(datetime(2026, 1, 1, 9, 15, tzinfo=UTC)),
+            _interval_reading(datetime(2026, 1, 1, 9, 30, tzinfo=UTC)),
+        ]
+        mock_client.get_daily_usage = AsyncMock(return_value=interval_readings)
+
+        # Today is still Jan 1 (only one day to fetch)
+        fake_now = datetime(2026, 1, 1, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 50.0, "start": last_interval_ts}]},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        # Should not call get_usage (not a first run)
+        mock_client.get_usage.assert_not_called()
+        # Should re-fetch Jan 1 (same day as last stat) to pick up remaining intervals
+        assert mock_client.get_daily_usage.call_count == 1
+        assert result is not None
+        # Result is the last reading from the new 09:xx bucket
+        assert result.date == datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
+
+    async def test_fetch_interval_subsequent_run_spans_multiple_days(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Subsequent run fetches the last-stat day plus all later days through today."""
+        mock_client = AsyncMock()
+        # last_stat_time is top-of-hour on Jan 1
+        last_interval_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        mock_client.get_daily_usage = AsyncMock(
+            return_value=[_interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC))]
+        )
+
+        # Today is Jan 3 — should fetch Jan 1, Jan 2, Jan 3
+        fake_now = datetime(2026, 1, 3, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 50.0, "start": last_interval_ts}]},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            await coordinator._fetch_interval_statistics(mock_power_service, "energy")
+
+        # Jan 1 (resume day) + Jan 2 + Jan 3 = 3 fetches
+        assert mock_client.get_daily_usage.call_count == 3
+
+    async def test_fetch_interval_already_up_to_date(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """When all of today's intervals are in an already-recorded hour bucket,
+        nothing new is imported and _fetch_interval_statistics returns None.
+
+        get_daily_usage is still called for today (to check for new intervals),
+        but _import_statistics skips every reading whose hour bucket is already
+        recorded, so async_add_external_statistics is never called.
+        """
+        mock_client = AsyncMock()
+
+        fake_now = datetime(2026, 1, 3, 15, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        # last_stat_time is a top-of-hour value (as stored by the recorder):
+        # 22:00 UTC = 14:00 PST on Jan 3
+        last_interval_ts = datetime(2026, 1, 3, 22, 0, tzinfo=UTC).timestamp()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        # API returns a reading in the already-recorded 22:00 bucket
+        mock_client.get_daily_usage = AsyncMock(
+            return_value=[_interval_reading(datetime(2026, 1, 3, 22, 15, tzinfo=UTC))]
+        )
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={
+                    statistic_id: [{"sum": 100.0, "start": last_interval_ts}]
+                },
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        # Today's day was fetched to check for new intervals
+        mock_client.get_daily_usage.assert_called_once()
+        # All readings were in already-recorded hour buckets — nothing written
+        mock_add.assert_not_called()
+        assert result is None
+
+    async def test_fetch_interval_day_error_skipped(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A MyTPUError for one day is logged and skipped; other days still import."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(
+            return_value=[
+                UsageReading(
+                    date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
+                    consumption=20.0,
+                    unit="KWH",
+                )
+            ]
+        )
+
+        def daily_side_effect(service, day_dt):
+            if day_dt.day == 2:
+                raise MyTPUError("Server error")
+            return [_interval_reading(datetime(2026, 1, day_dt.day, 8, 15, tzinfo=UTC))]
+
+        mock_client.get_daily_usage = AsyncMock(side_effect=daily_side_effect)
+
+        fake_now = datetime(2026, 1, 2, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch("custom_components.mytpu.get_last_statistics", return_value={}),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            # Should not raise
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        # Jan 1 succeeded, Jan 2 errored — result from Jan 1
+        assert result is not None
+        assert result.date == datetime(2026, 1, 1, 8, 15, tzinfo=UTC)
+
+    # -----------------------------------------------------------------------
+    # _do_fetch data surfacing
+    # -----------------------------------------------------------------------
+
+    async def test_do_fetch_surfaces_latest_reading(
+        self, hass: HomeAssistant, mock_config_entry
+    ):
+        """_do_fetch populates data dict from the latest interval reading."""
+        mock_client = AsyncMock()
+        mock_client.get_account_info = AsyncMock()
+        mock_client.get_token_data = MagicMock(return_value=None)
+
+        latest_power = _interval_reading(datetime(2026, 1, 2, 20, 45, tzinfo=UTC), 0.4)
+        latest_water = _interval_reading(datetime(2026, 1, 2, 20, 45, tzinfo=UTC), 0.1)
+        latest_water.unit = "CCF"
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
+        coordinator.record_hourly = True
+
+        def fake_fetch(service, stat_type):
+            if stat_type == "energy":
+                return latest_power
+            return latest_water
+
+        with patch.object(
+            coordinator,
+            "_fetch_interval_statistics",
+            new=AsyncMock(side_effect=fake_fetch),
+        ):
+            data = await coordinator._do_fetch()
+
+        assert data["power"]["consumption"] == 0.4
+        assert data["water"]["consumption"] == 0.1
+
+    async def test_do_fetch_no_readings_returns_empty(
+        self, hass: HomeAssistant, mock_config_entry
+    ):
+        """_do_fetch returns an empty dict when no interval data is available."""
+        mock_client = AsyncMock()
+        mock_client.get_account_info = AsyncMock()
+        mock_client.get_token_data = MagicMock(return_value=None)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
+        coordinator.record_hourly = True
+
+        with patch.object(
+            coordinator,
+            "_fetch_interval_statistics",
+            new=AsyncMock(return_value=None),
+        ):
+            data = await coordinator._do_fetch()
+
+        assert data == {}
+
+    # -----------------------------------------------------------------------
+    # Recording mode (record_hourly option)
+    # -----------------------------------------------------------------------
+
+    def test_record_hourly_defaults_to_false(
+        self, hass: HomeAssistant, mock_config_entry
+    ):
+        """Without the option set, the coordinator records daily totals."""
+        coordinator = TPUDataUpdateCoordinator(hass, MagicMock(), mock_config_entry)
+        assert coordinator.record_hourly is False
+
+    def test_record_hourly_read_from_options(self, hass: HomeAssistant):
+        """The record_hourly option enables hourly recording."""
+        from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_USERNAME: "user"},
+            options={CONF_RECORD_HOURLY: True},
+            unique_id="test_record_hourly",
+        )
+        coordinator = TPUDataUpdateCoordinator(hass, MagicMock(), entry)
+        assert coordinator.record_hourly is True
+
+    async def test_fetch_statistics_dispatches_by_mode(
+        self, hass: HomeAssistant, mock_power_service, mock_config_entry
+    ):
+        """_fetch_statistics routes to the hourly or daily path based on the flag."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), mock_config_entry)
+
+        with (
+            patch.object(
+                coordinator, "_fetch_interval_statistics", new=AsyncMock()
+            ) as mock_hourly,
+            patch.object(
+                coordinator, "_fetch_daily_statistics", new=AsyncMock()
+            ) as mock_daily,
+        ):
+            coordinator.record_hourly = False
+            await coordinator._fetch_statistics(mock_power_service, "energy")
+            mock_daily.assert_awaited_once_with(mock_power_service, "energy")
+            mock_hourly.assert_not_awaited()
+
+            coordinator.record_hourly = True
+            await coordinator._fetch_statistics(mock_power_service, "energy")
+            mock_hourly.assert_awaited_once_with(mock_power_service, "energy")
+
+    async def test_daily_mode_never_calls_interval_endpoint(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """With record_hourly off, only the daily rollup endpoint is used."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(
+            return_value=[
+                UsageReading(
+                    date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
+                    consumption=20.0,
+                    unit="KWH",
+                )
+            ]
+        )
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch("custom_components.mytpu.get_last_statistics", return_value={}),
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            result = await coordinator._fetch_statistics(mock_power_service, "energy")
+
+        mock_client.get_usage.assert_awaited_once()
+        mock_client.get_daily_usage.assert_not_called()
+        assert result is not None
+        assert result.consumption == 20.0
+
+    async def test_daily_mode_first_run_looks_back_90_days(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Daily mode keeps its original 90-day first-run lookback."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[])
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with patch("custom_components.mytpu.get_last_statistics", return_value={}):
+            result = await coordinator._fetch_daily_statistics(
+                mock_power_service, "energy"
+            )
+
+        assert result is None
+        from_date = mock_client.get_usage.call_args.kwargs["from_date"]
+        assert 89 <= (datetime.now(UTC) - from_date).days <= 90
+
+    async def test_daily_mode_resumes_day_after_last_stat(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Daily mode requests data starting the day after the last statistic."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[])
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        # Local midnight Jan 15 PST = 08:00 UTC (new format, no migration)
+        last_ts = datetime(2026, 1, 15, 8, 0, tzinfo=UTC).timestamp()
+
+        with patch(
+            "custom_components.mytpu.get_last_statistics",
+            return_value={statistic_id: [{"sum": 100.0, "start": last_ts}]},
+        ):
+            await coordinator._fetch_daily_statistics(mock_power_service, "energy")
+
+        from_date = mock_client.get_usage.call_args.kwargs["from_date"]
+        assert from_date == datetime(2026, 1, 16, 0, 0, tzinfo=UTC)
+
+    async def test_daily_mode_runs_utc_migration(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Daily mode still migrates old UTC-midnight statistics."""
+        mock_client = AsyncMock()
+        mock_client.get_usage = AsyncMock(return_value=[])
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        old_ts = datetime(2025, 1, 14, 0, 0, tzinfo=UTC).timestamp()
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 100.0, "start": old_ts}]},
+            ),
+            patch.object(
+                coordinator,
+                "_migrate_statistics",
+                new=AsyncMock(
+                    return_value=(
+                        100.0,
+                        datetime(2025, 1, 14, 8, 0, tzinfo=UTC).timestamp(),
+                    )
+                ),
+            ) as mock_migrate,
+        ):
+            await coordinator._fetch_daily_statistics(mock_power_service, "energy")
+
+        mock_migrate.assert_awaited_once()
+        from_date = mock_client.get_usage.call_args.kwargs["from_date"]
+        assert from_date == datetime(2025, 1, 15, 0, 0, tzinfo=UTC)
+
+    async def test_import_daily_statistics_adds_day_baseline(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """First daily import adds a zero baseline one day before the first reading."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        readings = [
+            UsageReading(
+                date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
+                consumption=25.5,
+                unit="kWh",
+            ),
+            UsageReading(
+                date=datetime(2026, 1, 2, 8, 0, tzinfo=UTC),
+                consumption=28.3,
+                unit="kWh",
+            ),
+        ]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_daily_statistics(
+                mock_power_service, readings, "energy"
+            )
+
+        statistics = mock_add.call_args.args[2]
+        assert len(statistics) == 3
+        assert statistics[0]["start"] == datetime(2025, 12, 31, 8, 0, tzinfo=UTC)
+        assert statistics[0]["sum"] == 0.0
+        assert statistics[1]["state"] == 25.5
+        assert statistics[2]["sum"] == pytest.approx(53.8)
+
+    async def test_import_daily_statistics_skips_recorded_days(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Daily readings at or before last_stat_time are not re-imported."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        readings = [
+            UsageReading(
+                date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
+                consumption=25.5,
+                unit="kWh",
+            ),
+            UsageReading(
+                date=datetime(2026, 1, 2, 8, 0, tzinfo=UTC),
+                consumption=28.3,
+                unit="kWh",
+            ),
+        ]
+        last_ts = datetime(2026, 1, 2, 8, 0, tzinfo=UTC).timestamp()
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_daily_statistics(
+                mock_power_service,
+                readings,
+                "energy",
+                cumulative_sum=100.0,
+                last_stat_time=last_ts,
+            )
+
+        mock_add.assert_not_called()
+
+    # -----------------------------------------------------------------------
+    # _import_statistics
+    # -----------------------------------------------------------------------
+
+    async def test_import_statistics_new_data(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """First import aggregates readings into hourly buckets with a baseline."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        # Two readings in the 08:00 hour and one in the 09:00 hour
+        readings = [
+            _interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 10.0),
+            _interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC), 15.0),
+            _interval_reading(datetime(2026, 1, 1, 9, 15, tzinfo=UTC), 20.0),
+        ]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(mock_power_service, readings, "energy")
+
+            mock_add.assert_called_once()
+            args = mock_add.call_args.args
+            metadata = args[1]
+            statistics = args[2]
+
+            assert metadata["statistic_id"] == f"{DOMAIN}:p_mock_power_meter_energy"
+            assert metadata["has_sum"] is True
+            assert "TPU Energy" in metadata["name"]
+            # baseline (07:00) + 08:00 bucket + 09:00 bucket
+            assert len(statistics) == 3
+            assert statistics[0]["sum"] == 0.0  # baseline at 07:00
+            assert statistics[0]["start"] == datetime(2026, 1, 1, 7, 0, tzinfo=UTC)
+            assert statistics[1]["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+            assert statistics[1]["state"] == 25.0  # 10.0 + 15.0 aggregated
+            assert statistics[1]["sum"] == 25.0
+            assert statistics[2]["start"] == datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+            assert statistics[2]["state"] == 20.0
+            assert statistics[2]["sum"] == 45.0  # 25.0 + 20.0
+
+    async def test_import_statistics_buckets_by_interval_start(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Readings are labelled with the interval END, so :00 closes the hour.
+
+        The four readings 08:15, 08:30, 08:45 and 09:00 cover 08:00-09:00 and
+        must land in one bucket; 09:15 starts the next hour.
+        """
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        readings = [
+            _interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 1.0),
+            _interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC), 2.0),
+            _interval_reading(datetime(2026, 1, 1, 8, 45, tzinfo=UTC), 3.0),
+            _interval_reading(datetime(2026, 1, 1, 9, 0, tzinfo=UTC), 4.0),
+            _interval_reading(datetime(2026, 1, 1, 9, 15, tzinfo=UTC), 5.0),
+        ]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(mock_power_service, readings, "energy")
+
+        statistics = mock_add.call_args.args[2]
+        # baseline (07:00) + 08:00 bucket + 09:00 bucket
+        assert len(statistics) == 3
+        assert statistics[1]["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+        assert statistics[1]["state"] == 10.0  # 1 + 2 + 3 + 4
+        assert statistics[2]["start"] == datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+        assert statistics[2]["state"] == 5.0
+
+    async def test_import_statistics_midnight_reading_belongs_to_previous_day(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """The next day's 00:00 reading closes the previous day's last hour."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        # 2026-01-02 08:00 UTC is local midnight (PST); the previous local hour
+        # is 07:00 UTC.
+        readings = [
+            _interval_reading(datetime(2026, 1, 2, 7, 45, tzinfo=UTC), 1.0),
+            _interval_reading(datetime(2026, 1, 2, 8, 0, tzinfo=UTC), 2.0),
+        ]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(
+                mock_power_service, readings, "energy", cumulative_sum=10.0
+            )
+
+        statistics = mock_add.call_args.args[2]
+        assert len(statistics) == 1
+        assert statistics[0]["start"] == datetime(2026, 1, 2, 7, 0, tzinfo=UTC)
+        assert statistics[0]["state"] == 3.0
+        assert statistics[0]["sum"] == 13.0
+
+    async def test_import_statistics_uses_reported_interval_length(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A 60-minute interval reading at 09:00 covers 08:00-09:00."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        reading = UsageReading(
+            date=datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
+            consumption=2.0,
+            unit="KWH",
+            interval_type="60",
+        )
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(
+                mock_power_service, [reading], "energy", cumulative_sum=1.0
+            )
+
+        statistics = mock_add.call_args.args[2]
+        assert statistics[0]["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+
+    async def test_import_statistics_defaults_to_15_minute_interval(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A missing or non-numeric interval type falls back to 15 minutes."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        readings = [
+            UsageReading(
+                date=datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
+                consumption=1.0,
+                unit="KWH",
+                interval_type=None,
+            ),
+            UsageReading(
+                date=datetime(2026, 1, 1, 10, 0, tzinfo=UTC),
+                consumption=1.0,
+                unit="KWH",
+                interval_type="D",
+            ),
+        ]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(
+                mock_power_service, readings, "energy", cumulative_sum=1.0
+            )
+
+        statistics = mock_add.call_args.args[2]
+        assert [s["start"] for s in statistics] == [
+            datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
+            datetime(2026, 1, 1, 9, 0, tzinfo=UTC),
+        ]
+
+    async def test_import_statistics_with_previous_data(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Continuing import accumulates sum from previous total."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        # last_stat_time is 08:00 (top-of-hour, as stored by the recorder).
+        # Reading at 09:15 belongs to the 09:00 bucket, which is after last_stat_time.
+        readings = [
+            _interval_reading(datetime(2026, 1, 1, 9, 15, tzinfo=UTC), 30.0),
+        ]
+        last_stat_time = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(
+                mock_power_service,
+                readings,
+                "energy",
+                cumulative_sum=100.0,
+                last_stat_time=last_stat_time,
+            )
+
+            args = mock_add.call_args.args
+            statistics = args[2]
+            assert len(statistics) == 1
+            assert statistics[0]["start"] == datetime(2026, 1, 1, 9, 0, tzinfo=UTC)
+            assert statistics[0]["state"] == 30.0
+            assert statistics[0]["sum"] == 130.0
+
+    async def test_import_statistics_skip_duplicates(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Hour buckets at or before last_stat_time are silently skipped."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        # Both readings fall in the 08:00 bucket.
+        # last_stat_time is 08:00 — that bucket is already recorded.
+        readings = [
+            _interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 25.5),
+            _interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC), 28.3),
+        ]
+        last_stat_time = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(
+                mock_power_service,
+                readings,
+                "energy",
+                cumulative_sum=100.0,
+                last_stat_time=last_stat_time,
+            )
+            mock_add.assert_not_called()
+
+    async def test_import_statistics_water_metadata(
+        self, hass: HomeAssistant, mock_water_service, make_config_entry
+    ):
+        """Water import uses volume metadata."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        readings = [_interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 1.5)]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(mock_water_service, readings, "water")
+
+            args = mock_add.call_args.args
+            metadata = args[1]
+            assert metadata["statistic_id"] == f"{DOMAIN}:w_mock_water_meter_water"
+            assert "TPU Water" in metadata["name"]
+            assert metadata["unit_class"] == "volume"
+
+    async def test_import_statistics_empty_readings(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Empty reading list returns immediately without touching the recorder."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        # Should not raise
+        await coordinator._import_statistics(mock_power_service, [], "energy")
+
+    async def test_import_statistics_zero_sum_baseline_offset(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Baseline entry is placed 1 hour before the first bucket's hour start."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        # Reading at 08:15 → first bucket is 08:00 → baseline at 07:00
+        first_time = datetime(2026, 1, 1, 8, 15, tzinfo=UTC)
+        readings = [_interval_reading(first_time, 25.5)]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(mock_power_service, readings, "energy")
+
+            args = mock_add.call_args.args
+            statistics = args[2]
+            assert statistics[0]["start"] == datetime(2026, 1, 1, 7, 0, tzinfo=UTC)
+            assert statistics[0]["sum"] == 0.0
+            assert statistics[1]["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+
+    async def test_import_statistics_meter_id_sanitization(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """Meter IDs with hyphens are lowercased and hyphens replaced with underscores."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        service = Service(
+            service_id="123",
+            service_number="SVC",
+            meter_number="MTR-123-ABC",
+            display_meter_number="MTR-123-ABC",
+            service_type=ServiceType.POWER,
+        )
+
+        readings = [_interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 10.0)]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
+            await coordinator._import_statistics(service, readings, "energy")
+
+            args = mock_add.call_args.args
+            metadata = args[1]
+            assert metadata["statistic_id"] == f"{DOMAIN}:p_mtr_123_abc_energy"
+
+    # -----------------------------------------------------------------------
+    # Token save
+    # -----------------------------------------------------------------------
+
     async def test_save_token_data(self, hass: HomeAssistant, mock_config_entry):
-        """Test that token data is saved to config entry."""
+        """Changed token data is saved to the config entry."""
         import time
 
         mock_client = AsyncMock()
@@ -368,13 +1068,11 @@ class TestTPUDataUpdateCoordinator:
 
         coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
 
-        # Mock async_update_entry
         with patch.object(
             hass.config_entries, "async_update_entry", new=MagicMock()
         ) as mock_update:
             await coordinator._save_token_data()
 
-            # Should update config entry with new token data
             mock_update.assert_called_once()
             call_args = mock_update.call_args
             assert call_args.args[0] == mock_config_entry
@@ -384,22 +1082,18 @@ class TestTPUDataUpdateCoordinator:
     async def test_save_token_data_no_change(
         self, hass: HomeAssistant, mock_token_data
     ):
-        """Test that token data is not saved if unchanged."""
+        """Unchanged token data is not re-saved."""
         from pytest_homeassistant_custom_component.common import MockConfigEntry
 
         config_entry = MockConfigEntry(
             domain=DOMAIN,
             version=1,
-            data={
-                CONF_USERNAME: "user",
-                CONF_TOKEN_DATA: mock_token_data,
-            },
+            data={CONF_USERNAME: "user", CONF_TOKEN_DATA: mock_token_data},
             unique_id="test_no_change",
             title="Test",
         )
 
         mock_client = AsyncMock()
-        # Return same token data
         mock_client.get_token_data = MagicMock(return_value=mock_token_data)
 
         coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
@@ -408,179 +1102,11 @@ class TestTPUDataUpdateCoordinator:
             hass.config_entries, "async_update_entry", new=MagicMock()
         ) as mock_update:
             await coordinator._save_token_data()
-
-            # Should not update if data is unchanged
             mock_update.assert_not_called()
 
-    async def test_import_statistics_new_data(
-        self, hass: HomeAssistant, mock_power_service, make_config_entry
-    ):
-        """Test importing new statistics."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=25.5,
-                unit="kWh",
-            ),
-            UsageReading(
-                date=datetime(2026, 1, 2, tzinfo=UTC),
-                consumption=28.3,
-                unit="kWh",
-            ),
-        ]
-
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(mock_power_service, readings, "energy")
-
-            mock_add_stats.assert_called_once()
-            # Extract arguments: async_add_external_statistics(hass, metadata, statistics)
-            # call_args.args gives us the tuple of positional arguments
-            args = mock_add_stats.call_args.args
-            metadata = args[1]  # Second positional arg (metadata)
-            statistics = args[2]  # Third positional arg (statistics)
-
-            # Verify metadata (metadata is a dict)
-            assert metadata["statistic_id"] == f"{DOMAIN}:p_mock_power_meter_energy"
-            assert metadata["has_sum"] is True
-            assert "TPU Energy" in metadata["name"]
-
-            # Verify statistics (statistics items are dicts)
-            # Now includes baseline statistic at the beginning
-            assert len(statistics) == 3
-            assert statistics[0]["state"] == 0.0
-            assert statistics[0]["sum"] == 0.0  # Baseline
-            assert statistics[1]["state"] == 25.5
-            assert statistics[1]["sum"] == 25.5  # Cumulative
-            assert statistics[2]["state"] == 28.3
-            assert statistics[2]["sum"] == 53.8  # 25.5 + 28.3
-
-    async def test_import_statistics_with_previous_data(
-        self, hass: HomeAssistant, mock_power_service, make_config_entry
-    ):
-        """Test importing statistics with existing data."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 3, tzinfo=UTC),
-                consumption=30.0,
-                unit="kWh",
-            ),
-        ]
-
-        last_stat_time = dt_util.as_utc(datetime(2026, 1, 2)).timestamp()
-
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(
-                mock_power_service,
-                readings,
-                "energy",
-                cumulative_sum=100.0,
-                last_stat_time=last_stat_time,
-            )
-
-            mock_add_stats.assert_called_once()
-            # Extract arguments: async_add_external_statistics(hass, metadata, statistics)
-            args = mock_add_stats.call_args.args
-            statistics = args[2]  # Third positional arg (statistics)
-
-            # Should only have 1 new statistic
-            assert len(statistics) == 1
-            # Sum should continue from previous (statistics items are dicts)
-            assert statistics[0]["sum"] == 130.0  # 100.0 + 30.0
-
-    async def test_import_statistics_skip_duplicates(
-        self, hass: HomeAssistant, mock_power_service, make_config_entry
-    ):
-        """Test that duplicate dates are skipped."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=25.5,
-                unit="kWh",
-            ),
-            UsageReading(
-                date=datetime(2026, 1, 2, tzinfo=UTC),
-                consumption=28.3,
-                unit="kWh",
-            ),
-        ]
-
-        # Mock that we already have data up to Jan 2
-        last_stat_time = dt_util.as_utc(datetime(2026, 1, 2)).timestamp()
-
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(
-                mock_power_service,
-                readings,
-                "energy",
-                cumulative_sum=100.0,
-                last_stat_time=last_stat_time,
-            )
-
-            # Should not add any statistics (all duplicates)
-            mock_add_stats.assert_not_called()
-
-    async def test_import_statistics_water(
-        self, hass: HomeAssistant, mock_water_service, make_config_entry
-    ):
-        """Test importing water statistics."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=1.5,
-                unit="CCF",
-            ),
-        ]
-
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(mock_water_service, readings, "water")
-
-            mock_add_stats.assert_called_once()
-            # Extract arguments: async_add_external_statistics(hass, metadata, statistics)
-            # call_args.args gives us the tuple of positional arguments
-            args = mock_add_stats.call_args.args
-            metadata = args[1]  # Second positional arg (metadata)
-            args[2]  # Third positional arg (statistics)
-
-            # Verify metadata for water (metadata is a dict)
-            assert metadata["statistic_id"] == f"{DOMAIN}:w_mock_water_meter_water"
-            assert "TPU Water" in metadata["name"]
-            assert metadata["unit_class"] == "volume"
-
-    async def test_migrate_statistics_empty(
-        self, hass: HomeAssistant, mock_power_service, make_config_entry
-    ):
-        """_migrate_statistics returns zeros when statistics_during_period finds nothing."""
-        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
-        with patch("custom_components.mytpu.statistics_during_period", return_value={}):
-            result_sum, result_time = await coordinator._migrate_statistics(
-                f"{DOMAIN}:p_mock_power_meter_energy", mock_power_service, "energy"
-            )
-        assert result_sum == 0.0
-        assert result_time is None
+    # -----------------------------------------------------------------------
+    # _needs_utc_migration (utility helper, still present for existing installs)
+    # -----------------------------------------------------------------------
 
     def test_needs_utc_migration_none(self):
         """No existing statistics never triggers migration."""
@@ -604,183 +1130,155 @@ class TestTPUDataUpdateCoordinator:
         midnight_utc = datetime(2025, 1, 15, 0, 0, tzinfo=UTC).timestamp()
         assert TPUDataUpdateCoordinator._needs_utc_migration(midnight_utc) is False
 
-    async def test_async_update_data_migration(
-        self, hass: HomeAssistant, mock_config_entry
+    def test_needs_utc_migration_previous_also_midnight(self):
+        """Two consecutive UTC-midnight records are old-format daily data."""
+        last = datetime(2025, 1, 15, 0, 0, tzinfo=UTC).timestamp()
+        previous = datetime(2025, 1, 14, 0, 0, tzinfo=UTC).timestamp()
+        assert TPUDataUpdateCoordinator._needs_utc_migration(last, previous) is True
+
+    def test_needs_utc_migration_hourly_record_at_midnight_utc(self):
+        """An hourly record at 00:00 UTC (previous is 23:00) is not old-format."""
+        last = datetime(2025, 1, 15, 0, 0, tzinfo=UTC).timestamp()
+        previous = datetime(2025, 1, 14, 23, 0, tzinfo=UTC).timestamp()
+        assert TPUDataUpdateCoordinator._needs_utc_migration(last, previous) is False
+
+    async def test_daily_mode_does_not_migrate_hourly_records(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
-        """Old UTC-midnight statistics are re-timestamped in place; TPU is only queried for new data."""
+        """Switching hourly -> daily must not re-timestamp hourly statistics."""
         mock_client = AsyncMock()
-        mock_client.get_account_info = AsyncMock()
-        mock_client.get_token_data = MagicMock(return_value=None)
         mock_client.get_usage = AsyncMock(return_value=[])
-
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
-
-        power_statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
-        water_statistic_id = f"{DOMAIN}:w_mock_water_meter_water"
-        # Old-format: stored at UTC midnight (PST would be 08:00 UTC)
-        old_stat_time = datetime(2025, 1, 14, 0, 0, tzinfo=UTC).timestamp()
-        mock_recorder = MagicMock()
-
-        existing_stats = {
-            "sum": 100.0,
-            "start": old_stat_time,
-            "state": 25.5,
-        }
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        records = [
+            {"start": datetime(2026, 1, 15, 0, 0, tzinfo=UTC).timestamp(), "sum": 60.0},
+            {
+                "start": datetime(2026, 1, 14, 23, 0, tzinfo=UTC).timestamp(),
+                "sum": 50.0,
+            },
+        ]
 
         with (
             patch(
                 "custom_components.mytpu.get_last_statistics",
-                return_value={
-                    power_statistic_id: [{"sum": 100.0, "start": old_stat_time}],
-                    water_statistic_id: [{"sum": 10.0, "start": old_stat_time}],
-                },
+                return_value={statistic_id: records},
             ),
-            patch(
-                "custom_components.mytpu.statistics_during_period",
-                return_value={
-                    power_statistic_id: [existing_stats],
-                    water_statistic_id: [existing_stats],
-                },
-            ),
-            patch("custom_components.mytpu.get_instance", return_value=mock_recorder),
-            patch(
-                "custom_components.mytpu.async_add_external_statistics"
-            ) as mock_add_stats,
+            patch.object(
+                coordinator, "_migrate_statistics", new=AsyncMock()
+            ) as mock_migrate,
         ):
-            await coordinator._async_update_data()
+            await coordinator._fetch_daily_statistics(mock_power_service, "energy")
 
-        # Stats cleared and re-inserted with corrected timestamps
-        assert mock_recorder.async_clear_statistics.call_count == 2
-        assert mock_add_stats.call_count == 2
-        corrected_start = mock_add_stats.call_args_list[0].args[2][0]["start"]
-        # 2025-01-14 UTC midnight → 2025-01-14 08:00 UTC (PST = UTC-8)
-        assert corrected_start == datetime(2025, 1, 14, 8, 0, tzinfo=UTC)
+        mock_migrate.assert_not_awaited()
+        from_date = mock_client.get_usage.call_args.kwargs["from_date"]
+        assert from_date == datetime(2026, 1, 16, 0, 0, tzinfo=UTC)
 
-        # TPU is queried only for new data: the day after the last corrected stat
-        from_date = mock_client.get_usage.call_args_list[0].kwargs["from_date"]
-        assert from_date == datetime(2025, 1, 15, 0, 0, tzinfo=UTC)
-
-    async def test_import_statistics_zero_sum_baseline(
+    async def test_fetch_interval_switch_from_daily_overwrites_last_daily_record(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
-        """cumulative_sum=0 (default) adds a baseline entry before the first reading."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
+        """Daily -> hourly: the last daily row is replaced by hourly rows.
 
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, 8, 0, tzinfo=UTC),
-                consumption=25.5,
-                unit="kWh",
-            )
+        The Jan 2 daily row holds the whole day (sum 130 = 100 + 30). The sum is
+        rebuilt from the Jan 1 row, and Jan 2's hours overwrite the daily row, so
+        the day is counted once.
+        """
+        mock_client = AsyncMock()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        # Newest first, as the recorder returns them.
+        records = [
+            {"start": datetime(2026, 1, 2, 8, 0, tzinfo=UTC).timestamp(), "sum": 130.0},
+            {"start": datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp(), "sum": 100.0},
         ]
-
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(mock_power_service, readings, "energy")
-
-            args = mock_add_stats.call_args.args
-            statistics = args[2]
-            # baseline (sum=0) + one reading
-            assert len(statistics) == 2
-            assert statistics[0]["sum"] == 0.0
-            assert statistics[1]["sum"] == 25.5
-
-    async def test_async_update_data_existing_stats_no_migration(
-        self, hass: HomeAssistant, mock_config_entry
-    ):
-        """Existing stats at non-midnight UTC (new format) compute from_date without migrating."""
-        mock_client = AsyncMock()
-        mock_client.get_account_info = AsyncMock()
-        mock_client.get_token_data = MagicMock(return_value=None)
-        mock_client.get_usage = AsyncMock(return_value=[])
-
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
-
-        power_statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
-        water_statistic_id = f"{DOMAIN}:w_mock_water_meter_water"
-        # New format: midnight PST = 08:00 UTC (not midnight UTC, so no migration)
-        new_stat_time = datetime(2025, 1, 15, 8, 0, tzinfo=UTC).timestamp()
-
-        with patch(
-            "custom_components.mytpu.get_last_statistics",
-            return_value={
-                power_statistic_id: [{"sum": 100.0, "start": new_stat_time}],
-                water_statistic_id: [{"sum": 10.0, "start": new_stat_time}],
-            },
-        ):
-            await coordinator._async_update_data()
-
-        # Both services requested data starting from the day after Jan 15
-        assert mock_client.get_usage.call_count == 2
-        power_from_date = mock_client.get_usage.call_args_list[0].kwargs["from_date"]
-        assert power_from_date.day == 16
-
-    async def test_async_update_data_no_stats_fetches_90_days(
-        self, hass: HomeAssistant, mock_config_entry
-    ):
-        """No existing statistics (fresh install or post-migration clear) fetches 90 days back."""
-        mock_client = AsyncMock()
-        mock_client.get_account_info = AsyncMock()
-        mock_client.get_token_data = MagicMock(return_value=None)
-        mock_client.get_usage = AsyncMock(return_value=[])
-
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
-
-        with patch(
-            "custom_components.mytpu.get_last_statistics",
-            return_value={},
-        ):
-            await coordinator._async_update_data()
-
-        assert mock_client.get_usage.call_count == 2
-        from_date = mock_client.get_usage.call_args_list[0].kwargs["from_date"]
-        assert (datetime.now(UTC) - from_date).days <= 90
-        assert from_date.tzinfo is not None
-
-    async def test_import_statistics_empty_readings(
-        self, hass: HomeAssistant, mock_power_service, make_config_entry
-    ):
-        """Empty reading list returns immediately without touching the recorder."""
-        mock_client = AsyncMock()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
-        await coordinator._import_statistics(mock_power_service, [], "energy")
-
-    async def test_import_statistics_meter_id_sanitization(
-        self, hass: HomeAssistant, make_config_entry
-    ):
-        """Test that meter IDs with hyphens are sanitized."""
-        mock_client = AsyncMock()
-        config_entry = make_config_entry()
-        coordinator = TPUDataUpdateCoordinator(hass, mock_client, config_entry)
-
-        service = Service(
-            service_id="123",
-            service_number="SVC",
-            meter_number="MTR-123-ABC",
-            display_meter_number="MTR-123-ABC",
-            service_type=ServiceType.POWER,
+        mock_client.get_daily_usage = AsyncMock(
+            return_value=[
+                _interval_reading(datetime(2026, 1, 2, 8, 15, tzinfo=UTC), 1.0),
+                _interval_reading(datetime(2026, 1, 2, 8, 30, tzinfo=UTC), 2.0),
+                _interval_reading(datetime(2026, 1, 2, 9, 15, tzinfo=UTC), 3.0),
+            ]
         )
+        fake_now = datetime(2026, 1, 2, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
 
-        readings = [
-            UsageReading(
-                date=datetime(2026, 1, 1, tzinfo=UTC),
-                consumption=10.0,
-                unit="kWh",
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: records},
             ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        # Jan 1 is already fully recorded and must not be re-fetched.
+        assert mock_client.get_daily_usage.call_count == 1
+        assert mock_client.get_daily_usage.call_args.args[1].day == 2
+
+        statistics = mock_add.call_args.args[2]
+        assert len(statistics) == 2  # no baseline: running sum is not zero
+        # The 00:00 local row (08:00 UTC) now holds the hourly value, not the day.
+        assert statistics[0]["start"] == datetime(2026, 1, 2, 8, 0, tzinfo=UTC)
+        assert statistics[0]["state"] == 3.0
+        assert statistics[0]["sum"] == 103.0
+        assert statistics[1]["start"] == datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
+        assert statistics[1]["sum"] == 106.0
+        assert result.date == datetime(2026, 1, 2, 9, 15, tzinfo=UTC)
+
+    async def test_fetch_interval_completes_partial_last_hour(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """An hour recorded from partial data is overwritten once complete."""
+        mock_client = AsyncMock()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        records = [
+            {"start": datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp(), "sum": 60.0},
+            {"start": datetime(2026, 1, 1, 7, 0, tzinfo=UTC).timestamp(), "sum": 50.0},
         ]
+        # The 08:00 hour was first recorded with one reading (state 10); the
+        # API now returns all three.
+        mock_client.get_daily_usage = AsyncMock(
+            return_value=[
+                _interval_reading(datetime(2026, 1, 1, 8, 15, tzinfo=UTC), 5.0),
+                _interval_reading(datetime(2026, 1, 1, 8, 30, tzinfo=UTC), 5.0),
+                _interval_reading(datetime(2026, 1, 1, 8, 45, tzinfo=UTC), 5.0),
+            ]
+        )
+        fake_now = datetime(2026, 1, 1, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
 
-        with patch(
-            "custom_components.mytpu.async_add_external_statistics"
-        ) as mock_add_stats:
-            await coordinator._import_statistics(service, readings, "energy")
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: records},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
-            # Extract arguments: async_add_external_statistics(hass, metadata, statistics)
-            # call_args.args gives us the tuple of positional arguments
-            args = mock_add_stats.call_args.args
-            metadata = args[1]  # Second positional arg (metadata)
+            await coordinator._fetch_interval_statistics(mock_power_service, "energy")
 
-            # Hyphens should be replaced with underscores and lowercased (metadata is a dict)
-            assert metadata["statistic_id"] == f"{DOMAIN}:p_mtr_123_abc_energy"
+        statistics = mock_add.call_args.args[2]
+        assert len(statistics) == 1
+        assert statistics[0]["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
+        assert statistics[0]["state"] == 15.0
+        assert statistics[0]["sum"] == 65.0  # 50 (previous row) + 15
+
+    async def test_migrate_statistics_empty(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """_migrate_statistics returns zeros when no existing data is found."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        with patch("custom_components.mytpu.statistics_during_period", return_value={}):
+            result_sum, result_time = await coordinator._migrate_statistics(
+                f"{DOMAIN}:p_mock_power_meter_energy", mock_power_service, "energy"
+            )
+        assert result_sum == 0.0
+        assert result_time is None

@@ -117,6 +117,86 @@ class TestUsageReading:
         assert reading.date == datetime(2025, 7, 15, 7, 0, tzinfo=UTC)
 
 
+class TestUsageReadingIntervalResponse:
+    """Tests for UsageReading.from_interval_response (15-min data)."""
+
+    def test_from_interval_response_basic(self):
+        """Parse a typical 15-minute interval entry."""
+        data = {
+            "usageDate": "2026-11-22 00:15",
+            "usageConsumptionValue": 0.652,
+            "uom": "KWH",
+            "usageCategory": "D",
+            "usageHighTemp": 39.0,
+            "usageLowTemp": 39.0,
+            "kVArh": "0.115",
+            "intervalType": "15",
+        }
+        reading = UsageReading.from_interval_response(data)
+
+        # 2026-11-22 00:15 PST (UTC-8) → 2026-11-22 08:15 UTC
+        assert reading.date == datetime(2026, 11, 22, 8, 15, tzinfo=UTC)
+        assert reading.consumption == 0.652
+        assert reading.unit == "KWH"
+        assert reading.high_temp == 39.0
+        assert reading.low_temp == 39.0
+        assert reading.kvarh == 0.115
+        assert reading.interval_type == "15"
+
+    def test_from_interval_response_summer(self):
+        """Interval timestamp in PDT (UTC-7) is stored correctly."""
+        data = {
+            "usageDate": "2025-07-15 13:30",  # PDT
+            "usageConsumptionValue": 0.3,
+            "uom": "KWH",
+        }
+        reading = UsageReading.from_interval_response(data)
+        # 13:30 PDT (UTC-7) → 20:30 UTC
+        assert reading.date == datetime(2025, 7, 15, 20, 30, tzinfo=UTC)
+
+    def test_from_interval_response_kvarh_zero_string(self):
+        """kVArh of '0.0' is parsed as 0.0 float."""
+        data = {
+            "usageDate": "2026-11-22 02:00",
+            "usageConsumptionValue": 0.159,
+            "uom": "KWH",
+            "kVArh": "0.0",
+        }
+        reading = UsageReading.from_interval_response(data)
+        assert reading.kvarh == 0.0
+
+    def test_from_interval_response_missing_kvarh(self):
+        """kVArh is None when not present in the response."""
+        data = {
+            "usageDate": "2026-11-22 03:00",
+            "usageConsumptionValue": 0.166,
+            "uom": "KWH",
+        }
+        reading = UsageReading.from_interval_response(data)
+        assert reading.kvarh is None
+
+    def test_from_interval_response_demand_peak_time(self):
+        """demandPeakTime is parsed when present."""
+        data = {
+            "usageDate": "2026-11-22 08:00",
+            "usageConsumptionValue": 0.416,
+            "uom": "KWH",
+            "demandPeakTime": "2026-11-22 08:00",
+        }
+        reading = UsageReading.from_interval_response(data)
+        assert reading.demand_peak_time == datetime(2026, 11, 22, 8, 0)
+
+    def test_from_interval_response_no_interval_type(self):
+        """interval_type is None when missing."""
+        data = {
+            "usageDate": "2026-11-22 01:00",
+            "usageConsumptionValue": 0.2,
+            "uom": "KWH",
+        }
+        reading = UsageReading.from_interval_response(data)
+        assert reading.interval_type is None
+
+
 class TestService:
     """Test Service model."""
 

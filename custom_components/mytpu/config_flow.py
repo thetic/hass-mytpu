@@ -8,8 +8,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import voluptuous as vol
-from homeassistant.config_entries import ConfigEntry, ConfigFlow, OptionsFlow
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigFlow,
+    OptionsFlow,
+    OptionsFlowWithReload,
+)
 from homeassistant.const import CONF_PASSWORD, CONF_USERNAME
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.exceptions import HomeAssistantError
 
@@ -21,9 +27,11 @@ from .auth import AuthError, MyTPUAuth
 from .client import MyTPUClient
 from .const import (
     CONF_POWER_SERVICE,
+    CONF_RECORD_HOURLY,
     CONF_TOKEN_DATA,
     CONF_UPDATE_INTERVAL_HOURS,
     CONF_WATER_SERVICE,
+    DEFAULT_RECORD_HOURLY,
     DEFAULT_UPDATE_INTERVAL_HOURS,
     DOMAIN,
 )
@@ -92,9 +100,10 @@ class TPUConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     @staticmethod
+    @callback
     def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
         """Get the options flow for this handler."""
-        return TPUOptionsFlow(config_entry)
+        return TPUOptionsFlow()
 
     def __init__(self) -> None:
         """Initialize the config flow."""
@@ -267,28 +276,34 @@ class TPUConfigFlow(ConfigFlow, domain=DOMAIN):
         )
 
 
-class TPUOptionsFlow(OptionsFlow):
-    """Handle an options flow for Tacoma Public Utilities."""
+class TPUOptionsFlow(OptionsFlowWithReload):
+    """Handle an options flow for Tacoma Public Utilities.
 
-    def __init__(self, config_entry: ConfigEntry) -> None:
-        """Initialize the options flow."""
-        self._config_entry = config_entry
+    Home Assistant reloads the config entry when the options change, so the
+    integration does not register an update listener.
+    """
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Handle the initial step of the options flow."""
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            return self.async_create_entry(data=user_input)
 
         options_schema = vol.Schema(
             {
                 vol.Optional(
                     CONF_UPDATE_INTERVAL_HOURS,
-                    default=self._config_entry.options.get(
+                    default=self.config_entry.options.get(
                         CONF_UPDATE_INTERVAL_HOURS, DEFAULT_UPDATE_INTERVAL_HOURS
                     ),
                 ): int,
+                vol.Optional(
+                    CONF_RECORD_HOURLY,
+                    default=self.config_entry.options.get(
+                        CONF_RECORD_HOURLY, DEFAULT_RECORD_HOURLY
+                    ),
+                ): bool,
             }
         )
 
