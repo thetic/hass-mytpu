@@ -1296,17 +1296,31 @@ class TestTPUDataUpdateCoordinator:
     async def test_convert_daily_history_waits_for_the_forward_backlog(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
-        """No conversion requests while still catching up to today."""
+        """No conversion requests while any statistic is still catching up."""
         coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
         coordinator.data = {}
         statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
-        coordinator._backlog.add(statistic_id)
 
-        with patch.object(coordinator, "_read_statistics", new=AsyncMock()) as read:
-            await coordinator._convert_daily_history(mock_power_service, "energy")
+        # Its own backlog, and another statistic's (water, fetched in the same
+        # refresh), both hold conversion back.
+        for backlog in (statistic_id, f"{DOMAIN}:w_mock_water_meter_water"):
+            coordinator._backlog = {backlog}
+            coordinator._convert_pending.clear()
+            with patch.object(coordinator, "_read_statistics", new=AsyncMock()) as read:
+                await coordinator._convert_daily_history(mock_power_service, "energy")
 
-        read.assert_not_awaited()
-        assert statistic_id in coordinator._convert_pending
+            read.assert_not_awaited()
+            assert statistic_id in coordinator._convert_pending
+
+        coordinator._backlog = set()
+        rows = self._daily_history([10])
+        days, _ = await self._convert(
+            coordinator,
+            mock_power_service,
+            rows,
+            lambda day: self._day_readings(day, 10.0),
+        )
+        assert days == [10]
 
     async def test_convert_daily_history_gives_up_on_a_day_that_keeps_failing(
         self, hass: HomeAssistant, mock_power_service, make_config_entry

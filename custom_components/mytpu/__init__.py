@@ -748,9 +748,10 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         statistic_id = self._statistic_id(service, stat_type)
         if statistic_id in self._convert_done:
             return
-        if self.data is None or statistic_id in self._backlog:
-            # First refresh, or still catching up to today: convert afterwards,
-            # so the two do not each send requests at the same time.
+        if self.data is None or self._backlog:
+            # First refresh, or any statistic still catching up to today:
+            # convert afterwards, so the two do not each send requests at the
+            # same time (power and water are fetched in the same refresh).
             self._convert_pending.add(statistic_id)
             return
 
