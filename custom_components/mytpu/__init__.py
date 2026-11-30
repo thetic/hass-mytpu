@@ -583,7 +583,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # one would move that point past it and leave the failed day missing
         # for good.
         all_readings = []
-        fetch_error: MyTPUError | RequestBlockedError | None = None
+        fetch_error: MyTPUError | RequestBlockedError | TimeoutError | None = None
         current = start_date
         while current <= end_date:
             day_dt = datetime(
@@ -594,7 +594,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             try:
                 readings = await self.client.get_daily_usage(service, day_dt)
-            except (MyTPUError, RequestBlockedError) as err:
+            except (MyTPUError, RequestBlockedError, TimeoutError) as err:
                 _LOGGER.warning(
                     "Could not fetch interval data for %s on %s: %s",
                     statistic_id,

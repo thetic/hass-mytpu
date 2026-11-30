@@ -2088,6 +2088,40 @@ class TestTPUDataUpdateCoordinator:
         mock_add.assert_called_once()
         assert mock_client.get_daily_usage.call_count == 3
 
+    async def test_fetch_interval_timeout_imports_prior_days_then_raises(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A timeout mid-chunk keeps the days already fetched, then stops."""
+        mock_client = AsyncMock()
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        last_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+
+        async def get_daily_usage(_service, day_dt):
+            if day_dt.day == 3:
+                raise TimeoutError()
+            return [_interval_reading(datetime(2026, 1, day_dt.day, 8, 15, tzinfo=UTC))]
+
+        mock_client.get_daily_usage = AsyncMock(side_effect=get_daily_usage)
+        fake_now = datetime(2026, 1, 5, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 50.0, "start": last_ts}]},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+            pytest.raises(TimeoutError),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            await coordinator._fetch_interval_statistics(mock_power_service, "energy")
+
+        mock_add.assert_called_once()
+        assert mock_client.get_daily_usage.call_count == 3
+
     # -----------------------------------------------------------------------
     # _do_fetch data surfacing
     # -----------------------------------------------------------------------
