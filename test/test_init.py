@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.mytpu import (
     BACKFILL_CATCH_UP_DELAY_SECONDS,
+    BACKFILL_RETRY_DELAY_SECONDS,
     MAX_BACKFILL_DAYS_PER_REFRESH,
     TPUDataUpdateCoordinator,
     _service_from_config,
@@ -750,6 +751,73 @@ class TestTPUDataUpdateCoordinator:
 
         await coordinator.async_shutdown()
         cancel.assert_called_once()
+
+    async def test_catch_up_callback_requests_refresh(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """The scheduled callback clears its handle and requests a refresh."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+        coordinator.async_request_refresh = AsyncMock()
+
+        with (
+            patch.object(coordinator, "_do_fetch", AsyncMock(return_value={})),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later,
+        ):
+            await coordinator._async_update_data()
+
+        callback = mock_later.call_args.args[2]
+        assert coordinator._cancel_catch_up is not None
+
+        await callback(datetime.now(UTC))
+
+        assert coordinator._cancel_catch_up is None
+        coordinator.async_request_refresh.assert_awaited_once()
+
+    async def test_update_schedules_retry_after_failed_refresh(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """A failed refresh with a backlog schedules a slower retry and re-raises."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=UpdateFailed("Request to MyTPU timed out")),
+            ),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later,
+            pytest.raises(UpdateFailed),
+        ):
+            await coordinator._async_update_data()
+
+        mock_later.assert_called_once()
+        assert mock_later.call_args.args[:2] == (hass, BACKFILL_RETRY_DELAY_SECONDS)
+
+    async def test_update_auth_failure_does_not_schedule_retry(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """Auth failures are not retried by the backlog catch-up."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=ConfigEntryAuthFailed("bad credentials")),
+            ),
+            patch("custom_components.mytpu.async_call_later") as mock_later,
+            pytest.raises(ConfigEntryAuthFailed),
+        ):
+            await coordinator._async_update_data()
+
+        mock_later.assert_not_called()
 
     async def test_update_does_not_schedule_catch_up_without_backlog(
         self, hass: HomeAssistant, make_config_entry

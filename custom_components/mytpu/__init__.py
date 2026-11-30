@@ -63,6 +63,9 @@ DEFAULT_INTERVAL_MINUTES = 15
 MAX_BACKFILL_DAYS_PER_REFRESH = 5
 # Pause between catch-up refreshes while a backlog remains.
 BACKFILL_CATCH_UP_DELAY_SECONDS = 5
+# Longer pause before retrying after a failed refresh, so a struggling server
+# is not hammered while the backlog is still being worked through.
+BACKFILL_RETRY_DELAY_SECONDS = 60
 
 
 def _interval_minutes(reading: Any) -> int:
@@ -179,20 +182,28 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data, re-logging in automatically if token refresh fails."""
         try:
-            data = await self._do_fetch()
-        except ServerError as err:
-            await self._relogin_or_raise(err)
-            # Re-login succeeded — retry once with the fresh token
             try:
                 data = await self._do_fetch()
-            except ServerError as retry_err:
-                raise UpdateFailed(
-                    f"MyTPU server error after re-login: {retry_err}"
-                ) from retry_err
+            except ServerError as err:
+                await self._relogin_or_raise(err)
+                # Re-login succeeded — retry once with the fresh token
+                try:
+                    data = await self._do_fetch()
+                except ServerError as retry_err:
+                    raise UpdateFailed(
+                        f"MyTPU server error after re-login: {retry_err}"
+                    ) from retry_err
+        except UpdateFailed:
+            # A failed chunk (for example one slow day timing out) must not
+            # leave the backlog waiting for the next regular poll.
+            self._schedule_catch_up(BACKFILL_RETRY_DELAY_SECONDS)
+            raise
         self._schedule_catch_up()
         return data
 
-    def _schedule_catch_up(self) -> None:
+    def _schedule_catch_up(
+        self, delay: float = BACKFILL_CATCH_UP_DELAY_SECONDS
+    ) -> None:
         """Refresh again soon while an interval backlog remains."""
         if not self._backlog or self._cancel_catch_up is not None:
             return
@@ -201,9 +212,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._cancel_catch_up = None
             await self.async_request_refresh()
 
-        self._cancel_catch_up = async_call_later(
-            self.hass, BACKFILL_CATCH_UP_DELAY_SECONDS, _catch_up
-        )
+        self._cancel_catch_up = async_call_later(self.hass, delay, _catch_up)
 
     async def async_shutdown(self) -> None:
         """Cancel any pending catch-up refresh."""
