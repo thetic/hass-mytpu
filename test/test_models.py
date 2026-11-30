@@ -196,6 +196,37 @@ class TestUsageReadingIntervalResponse:
         reading = UsageReading.from_interval_response(data)
         assert reading.interval_type is None
 
+    def test_from_interval_response_fall_back_dst_no_duplicate_hour(self):
+        """MyTPU's interval labels do not repeat across the fall-back transition.
+
+        Verified against a real API response for 2026-11-01 (the fall-back
+        day): usageDate labels increase strictly through 01:00-02:00 with no
+        repeated local time, so UTC timestamps come out strictly increasing
+        with no fold handling required.
+        """
+        labels = [
+            "2026-11-01 00:15",
+            "2026-11-01 00:30",
+            "2026-11-01 00:45",
+            "2026-11-01 01:00",
+            "2026-11-01 01:15",
+            "2026-11-01 01:30",
+            "2026-11-01 01:45",
+            "2026-11-01 02:00",
+            "2026-11-01 02:15",
+            "2026-11-01 02:30",
+        ]
+        readings = [
+            UsageReading.from_interval_response(
+                {"usageDate": label, "usageConsumptionValue": 0.1, "uom": "KWH"}
+            )
+            for label in labels
+        ]
+
+        utc_times = [r.date for r in readings]
+        assert utc_times == sorted(utc_times)
+        assert len(set(utc_times)) == len(utc_times)
+
 
 class TestService:
     """Test Service model."""

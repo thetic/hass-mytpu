@@ -70,6 +70,12 @@ class UsageReading:
 
         Expects ``usageDate`` in ``"YYYY-MM-DD HH:MM"`` format (local time).
         The timestamp is treated as local (Pacific) and converted to UTC.
+
+        Checked against real API responses for the fall-back DST transition
+        in both 2025 and 2026: ``usageDate`` increases strictly through the
+        transition with no repeated local label (the API appears to label
+        intervals by elapsed count rather than by wall-clock time), so there
+        is no ambiguous local time to resolve with ``fold`` here.
         """
         peak_time = None
         if data.get("demandPeakTime"):

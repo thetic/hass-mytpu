@@ -181,7 +181,10 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Save updated token data to config entry if changed
             await self._save_token_data()
 
-            data: dict[str, Any] = {}
+            # Start from the previous refresh's data so a service that has
+            # nothing new to import this cycle keeps showing its last known
+            # value instead of going unknown.
+            data: dict[str, Any] = dict(self.data) if self.data else {}
 
             if self.power_service:
                 latest = await self._fetch_statistics(self.power_service, "energy")
@@ -304,8 +307,13 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
           replaced by its hourly value and the rest of that day's hours follow,
           so the day is not counted twice after switching to hourly mode.
 
+        With only one record there is nothing earlier to rebuild the sum from,
+        so that record is re-imported too, with the running sum restarted at
+        zero.
+
         Returns the most recent UsageReading imported, or None if nothing new
-        was fetched.
+        was imported. If a day cannot be fetched, the days before it are
+        imported and the MyTPUError is then re-raised.
         """
         statistic_id = self._statistic_id(service, stat_type)
 
@@ -316,6 +324,9 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Used as the "already recorded" cutoff and the running sum.
         last_stat_time: float | None = None
         cumulative_sum = 0.0
+        # Only true when there is no existing data at all — controls whether
+        # _import_statistics writes a zero-sum baseline row.
+        write_baseline = not records
         if records:
             newest_stat_time = records[-1].get("start")
             if len(records) > 1:
@@ -323,8 +334,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 last_stat_time = records[-2].get("start")
                 cumulative_sum = float(records[-2].get("sum") or 0.0)
             else:
-                last_stat_time = newest_stat_time
-                cumulative_sum = float(records[-1].get("sum") or 0.0)
+                # Only one record: there is nothing earlier to rebuild the sum
+                # from, so start the running sum at zero and re-import that
+                # record's hour along with everything after it. This is not a
+                # first import, so no baseline row is written.
+                last_stat_time = None
+                cumulative_sum = 0.0
 
         # Determine the first local calendar date we need to fetch.
         today_local: date = datetime.now(dt_util.DEFAULT_TIME_ZONE).date()
@@ -353,7 +368,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 return None
 
         # Fetch intervals day-by-day from start_date through today (inclusive).
+        # Stop at the first day that fails. The next refresh resumes from the
+        # day of the newest recorded statistic, so importing days after a failed
+        # one would move that point past it and leave the failed day missing
+        # for good.
         all_readings = []
+        fetch_error: MyTPUError | None = None
         current = start_date
         while current <= today_local:
             day_dt = datetime(
@@ -371,21 +391,28 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     current,
                     err,
                 )
-                readings = []
+                fetch_error = err
+                break
 
             all_readings.extend(readings)
             current += timedelta(days=1)
 
-        if not all_readings:
-            return None
+        last_imported = None
+        if all_readings:
+            # Keep the days fetched before any failure.
+            last_imported = await self._import_statistics(
+                service,
+                all_readings,
+                stat_type,
+                cumulative_sum=cumulative_sum,
+                last_stat_time=last_stat_time,
+                write_baseline=write_baseline,
+            )
 
-        last_imported = await self._import_statistics(
-            service,
-            all_readings,
-            stat_type,
-            cumulative_sum=cumulative_sum,
-            last_stat_time=last_stat_time,
-        )
+        if fetch_error is not None:
+            # Report the failure like any other API error so the refresh is
+            # retried, rather than treating the failed day as empty.
+            raise fetch_error
 
         return last_imported
 
@@ -395,14 +422,11 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         Caps the first-run lookback to 7 days — interval data older than that
         is unlikely to be available from the MyTPU API, and a longer window
         would issue one HTTP request per day in the fetch loop.  Returns None
-        if no readings are available.
+        if no readings are available. API errors are not swallowed: they reach
+        the same handling as every other request.
         """
         from_date = datetime.now(UTC) - timedelta(days=7)
-        try:
-            readings = await self.client.get_usage(service, from_date=from_date)
-        except MyTPUError as err:
-            _LOGGER.warning("Could not fetch daily rollup for %s: %s", service, err)
-            return None
+        readings = await self.client.get_usage(service, from_date=from_date)
 
         if not readings:
             return None
@@ -638,8 +662,16 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         *,
         cumulative_sum: float = 0.0,
         last_stat_time: float | None = None,
+        write_baseline: bool = False,
     ) -> Any | None:
         """Import 15-minute readings as hourly long-term statistics.
+
+        ``write_baseline`` should be True only for a true first import (no
+        existing statistics at all); it adds a zero-sum row before the first
+        bucket so the Energy Dashboard shows consumption instead of a
+        cumulative total. It is independent of ``cumulative_sum``, which may
+        also be 0.0 when resuming from a single existing record that is being
+        re-imported.
 
         Returns the last UsageReading that was actually written, or None if
         all readings were already recorded (all skipped by the duplicate guard).
@@ -679,7 +711,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # On the very first import add a zero-sum baseline at the hour before
         # the first bucket so the Energy Dashboard shows consumption correctly.
         first_hour = min(hourly_buckets)
-        if cumulative_sum == 0.0:
+        if write_baseline:
             baseline_time = first_hour - timedelta(hours=1)
             statistics.append(
                 StatisticData(

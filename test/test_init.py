@@ -438,15 +438,14 @@ class TestTPUDataUpdateCoordinator:
         # Jan 1 (resume day) + Jan 2 + Jan 3 = 3 fetches
         assert mock_client.get_daily_usage.call_count == 3
 
-    async def test_fetch_interval_already_up_to_date(
+    async def test_fetch_interval_single_record_is_reimported(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
-        """When all of today's intervals are in an already-recorded hour bucket,
-        nothing new is imported and _fetch_interval_statistics returns None.
+        """With only one existing record, its hour is re-imported too.
 
-        get_daily_usage is still called for today (to check for new intervals),
-        but _import_statistics skips every reading whose hour bucket is already
-        recorded, so async_add_external_statistics is never called.
+        There is nothing earlier to rebuild the running sum from, so the
+        running sum restarts at zero and the existing record's own hour
+        bucket is written again along with anything newer.
         """
         mock_client = AsyncMock()
 
@@ -456,7 +455,7 @@ class TestTPUDataUpdateCoordinator:
         last_interval_ts = datetime(2026, 1, 3, 22, 0, tzinfo=UTC).timestamp()
         statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
 
-        # API returns a reading in the already-recorded 22:00 bucket
+        # API returns a reading in that same 22:00 bucket
         mock_client.get_daily_usage = AsyncMock(
             return_value=[_interval_reading(datetime(2026, 1, 3, 22, 15, tzinfo=UTC))]
         )
@@ -483,14 +482,62 @@ class TestTPUDataUpdateCoordinator:
 
         # Today's day was fetched to check for new intervals
         mock_client.get_daily_usage.assert_called_once()
-        # All readings were in already-recorded hour buckets — nothing written
-        mock_add.assert_not_called()
-        assert result is None
+        # The single existing record's hour is re-imported: running sum
+        # restarts at zero, no baseline row, and the hour is written again.
+        mock_add.assert_called_once()
+        statistics = mock_add.call_args.args[2]
+        assert len(statistics) == 1
+        assert statistics[0]["start"] == datetime(2026, 1, 3, 22, 0, tzinfo=UTC)
+        assert statistics[0]["sum"] == statistics[0]["state"]
+        assert result is not None
 
-    async def test_fetch_interval_day_error_skipped(
+    async def test_fetch_interval_resume_date_after_today_returns_none(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
-        """A MyTPUError for one day is logged and skipped; other days still import."""
+        """If the newest record's day is already past today, nothing is fetched.
+
+        This can happen right after a clock change or if the recorder has a
+        future-dated statistic; there is nothing to resume, so the coordinator
+        should not call the API at all.
+        """
+        mock_client = AsyncMock()
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        # Newest record is on Jan 5; "now" is Jan 3 (before that day).
+        newest_ts = datetime(2026, 1, 5, 8, 0, tzinfo=UTC).timestamp()
+        fake_now = datetime(2026, 1, 3, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 10.0, "start": newest_ts}]},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(
+                mock_power_service, "energy"
+            )
+
+        assert result is None
+        mock_client.get_daily_usage.assert_not_called()
+
+    async def test_fetch_interval_day_error_imports_prior_days_then_raises(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A MyTPUError for one day imports the days before it, then re-raises.
+
+        The resume point for the next refresh is the day of the newest
+        imported statistic, so days after a failed one must not be imported:
+        that would move the resume point past the failed day and leave it
+        permanently missing. The failure is surfaced so the refresh is
+        retried instead of being treated as an empty day.
+        """
         mock_client = AsyncMock()
         mock_client.get_usage = AsyncMock(
             return_value=[
@@ -516,20 +563,24 @@ class TestTPUDataUpdateCoordinator:
         with (
             patch("custom_components.mytpu.get_last_statistics", return_value={}),
             patch("custom_components.mytpu.datetime") as mock_dt,
-            patch("custom_components.mytpu.async_add_external_statistics"),
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
         ):
             mock_dt.now.return_value = fake_now
             mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
             mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
 
-            # Should not raise
-            result = await coordinator._fetch_interval_statistics(
-                mock_power_service, "energy"
-            )
+            with pytest.raises(MyTPUError, match="Server error"):
+                await coordinator._fetch_interval_statistics(
+                    mock_power_service, "energy"
+                )
 
-        # Jan 1 succeeded, Jan 2 errored — result from Jan 1
-        assert result is not None
-        assert result.date == datetime(2026, 1, 1, 8, 15, tzinfo=UTC)
+        # Jan 1 (before the failure) was still imported.
+        statistics = mock_add.call_args.args[2]
+        assert any(
+            s["start"] == datetime(2026, 1, 1, 8, 0, tzinfo=UTC) for s in statistics
+        )
+        # Jan 2 never succeeded, and Jan 3 (after the failure) was never fetched.
+        assert mock_client.get_daily_usage.call_count == 2
 
     # -----------------------------------------------------------------------
     # _do_fetch data surfacing
@@ -584,6 +635,35 @@ class TestTPUDataUpdateCoordinator:
             data = await coordinator._do_fetch()
 
         assert data == {}
+
+    async def test_do_fetch_keeps_last_known_value_when_nothing_new(
+        self, hass: HomeAssistant, mock_config_entry
+    ):
+        """A poll with nothing new to import keeps the previous reading.
+
+        When _fetch_statistics returns None for a service (e.g. that service's
+        hour bucket was already recorded this cycle), the sensor should not go
+        unknown; it should keep showing the value from the previous refresh.
+        """
+        mock_client = AsyncMock()
+        mock_client.get_account_info = AsyncMock()
+        mock_client.get_token_data = MagicMock(return_value=None)
+
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, mock_config_entry)
+        coordinator.record_hourly = True
+        # Simulate data left over from the previous successful refresh.
+        coordinator.data = {
+            "power": {"consumption": 0.4, "date": "2026-01-02", "unit": "KWH"}
+        }
+
+        with patch.object(
+            coordinator,
+            "_fetch_interval_statistics",
+            new=AsyncMock(return_value=None),
+        ):
+            data = await coordinator._do_fetch()
+
+        assert data["power"]["consumption"] == 0.4
 
     # -----------------------------------------------------------------------
     # Recording mode (record_hourly option)
@@ -806,7 +886,9 @@ class TestTPUDataUpdateCoordinator:
         ]
 
         with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
-            await coordinator._import_statistics(mock_power_service, readings, "energy")
+            await coordinator._import_statistics(
+                mock_power_service, readings, "energy", write_baseline=True
+            )
 
             mock_add.assert_called_once()
             args = mock_add.call_args.args
@@ -845,7 +927,9 @@ class TestTPUDataUpdateCoordinator:
         ]
 
         with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
-            await coordinator._import_statistics(mock_power_service, readings, "energy")
+            await coordinator._import_statistics(
+                mock_power_service, readings, "energy", write_baseline=True
+            )
 
         statistics = mock_add.call_args.args[2]
         # baseline (07:00) + 08:00 bucket + 09:00 bucket
@@ -1018,7 +1102,9 @@ class TestTPUDataUpdateCoordinator:
         readings = [_interval_reading(first_time, 25.5)]
 
         with patch("custom_components.mytpu.async_add_external_statistics") as mock_add:
-            await coordinator._import_statistics(mock_power_service, readings, "energy")
+            await coordinator._import_statistics(
+                mock_power_service, readings, "energy", write_baseline=True
+            )
 
             args = mock_add.call_args.args
             statistics = args[2]
