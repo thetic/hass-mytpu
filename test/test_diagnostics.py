@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
+from custom_components.mytpu import TPUDataUpdateCoordinator
 from custom_components.mytpu.const import DOMAIN
 from custom_components.mytpu.diagnostics import async_get_config_entry_diagnostics
 
@@ -37,16 +39,15 @@ async def test_diagnostics_includes_coordinator_state(
     """A loaded entry reports its coordinator state."""
     mock_config_entry.add_to_hass(hass)
 
-    class _Coordinator:
-        record_hourly = True
-        water_unit = "gal"
-        last_update_success = True
-        _backlog = {"b", "a"}
-        _convert_pending = {"c"}
-        _blocked = {"until": 0.0, "count": 2}
+    coordinator = TPUDataUpdateCoordinator(hass, MagicMock(), mock_config_entry)
+    coordinator._backlog = {"b", "a"}
+    coordinator._convert_pending = {"c"}
+    coordinator._blocked["count"] = 2
+    coordinator.water_unit = "gal"
+    coordinator.record_hourly = True
 
     hass.data.setdefault(DOMAIN, {})[mock_config_entry.entry_id] = {
-        "coordinator": _Coordinator()
+        "coordinator": coordinator
     }
 
     result = await async_get_config_entry_diagnostics(hass, mock_config_entry)
@@ -54,7 +55,7 @@ async def test_diagnostics_includes_coordinator_state(
     assert result["coordinator"] == {
         "record_hourly": True,
         "water_unit": "gal",
-        "last_update_success": True,
+        "last_update_success": coordinator.last_update_success,
         "backlog": ["a", "b"],
         "convert_pending": ["c"],
         "blocked_count": 2,

@@ -5,12 +5,20 @@ import logging
 import re
 import time
 from dataclasses import dataclass
+from typing import Any
 
 import aiohttp
 
 BASE_URL = "https://myaccount.mytpu.org"
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _describe(result: Any) -> str:
+    """Describe a response without its values, which may hold tokens."""
+    if isinstance(result, dict):
+        return f"keys: {sorted(result)}"
+    return f"type: {type(result).__name__}"
 
 
 @dataclass
@@ -159,7 +167,7 @@ class MyTPUAuth:
             result = await resp.json()
 
             if "access_token" not in result:
-                raise AuthError(f"No access token in response (keys: {sorted(result)})")
+                raise AuthError(f"No access token in response ({_describe(result)})")
 
             expires_in = result.get("expires_in", 3600)
             user_info = result.get("user", {})
@@ -308,10 +316,10 @@ class MyTPUAuth:
 
             if "access_token" not in result:
                 _LOGGER.error(
-                    "No access token in refresh response (keys: %s)", sorted(result)
+                    "No access token in refresh response (%s)", _describe(result)
                 )
                 raise AuthError(
-                    f"No access token in refresh response (keys: {sorted(result)})"
+                    f"No access token in refresh response ({_describe(result)})"
                 )
 
             expires_in = result.get("expires_in", 3600)

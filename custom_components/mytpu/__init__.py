@@ -297,6 +297,18 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         self._cancel_catch_up = async_call_later(self.hass, delay, _catch_up)
 
+    @property
+    def diagnostics_state(self) -> dict[str, Any]:
+        """Return state for the diagnostics download (no credentials)."""
+        return {
+            "record_hourly": self.record_hourly,
+            "water_unit": self.water_unit,
+            "last_update_success": self.last_update_success,
+            "backlog": sorted(self._backlog),
+            "convert_pending": sorted(self._convert_pending),
+            "blocked_count": self._blocked["count"],
+        }
+
     async def async_shutdown(self) -> None:
         """Cancel any pending catch-up refresh."""
         if self._cancel_catch_up is not None:

@@ -682,3 +682,12 @@ class TestBlockedRequests:
                     await _expired_auth().get_token(session)
         assert "SECRET-REFRESH" not in str(err.value)
         assert "SECRET-REFRESH" not in caplog.text
+
+    async def test_non_object_response_does_not_mask_auth_error(self):
+        async with aiohttp.ClientSession() as session:
+            with aioresponses() as m:
+                m.get(f"{BASE_URL}/eportal/", status=200, body=_LOGIN_PAGE)
+                m.get(f"{BASE_URL}/eportal/main.abc123.js", status=200, body=_BASIC_JS)
+                m.post(f"{BASE_URL}/rest/oauth/token", status=200, payload=["x"])
+                with pytest.raises(AuthError, match="type: list"):
+                    await MyTPUAuth().async_login("user", "pass", session)

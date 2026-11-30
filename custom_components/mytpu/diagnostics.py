@@ -32,14 +32,5 @@ async def async_get_config_entry_diagnostics(
         "entry": async_redact_data(
             {"data": dict(entry.data), "options": dict(entry.options)}, TO_REDACT
         ),
-        "coordinator": None
-        if coordinator is None
-        else {
-            "record_hourly": coordinator.record_hourly,
-            "water_unit": coordinator.water_unit,
-            "last_update_success": coordinator.last_update_success,
-            "backlog": sorted(coordinator._backlog),
-            "convert_pending": sorted(coordinator._convert_pending),
-            "blocked_count": coordinator._blocked["count"],
-        },
+        "coordinator": None if coordinator is None else coordinator.diagnostics_state,
     }
