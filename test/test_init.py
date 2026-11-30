@@ -1566,6 +1566,7 @@ class TestTPUDataUpdateCoordinator:
         assert statistics[0]["sum"] == 103.0
         assert statistics[1]["start"] == datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         assert statistics[1]["sum"] == 106.0
+        assert result is not None
         assert result.date == datetime(2026, 1, 2, 9, 15, tzinfo=UTC)
 
     async def test_fetch_interval_completes_partial_last_hour(

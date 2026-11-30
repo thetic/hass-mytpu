@@ -869,9 +869,11 @@ class TestTPUOptionsFlow:
 
         result = await flow.async_step_init()
 
+        data_schema = result["data_schema"]
+        assert data_schema is not None
         key = next(
             k
-            for k in result["data_schema"].schema
+            for k in data_schema.schema
             if isinstance(k, vol.Optional) and k.schema == CONF_RECORD_HOURLY
         )
         assert key.default() is False
@@ -890,9 +892,11 @@ class TestTPUOptionsFlow:
 
         result = await flow.async_step_init()
 
+        data_schema = result["data_schema"]
+        assert data_schema is not None
         key = next(
             k
-            for k in result["data_schema"].schema
+            for k in data_schema.schema
             if isinstance(k, vol.Optional) and k.schema == CONF_RECORD_HOURLY
         )
         assert key.default() is True
