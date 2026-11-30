@@ -1352,6 +1352,30 @@ class TestTPUDataUpdateCoordinator:
         assert statistic_id not in coordinator._convert_retry
         assert statistic_id in coordinator._convert_done
 
+    async def test_convert_daily_history_gives_up_on_a_day_that_times_out(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A day whose request always times out does not block the rest."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator.data = {}
+        rows = self._daily_history([10, 11, 12])
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        def daily(day: int):
+            return TimeoutError() if day == 12 else self._day_readings(day, 10.0)
+
+        for _ in range(2):
+            days, _ = await self._convert(coordinator, mock_power_service, rows, daily)
+            assert days == [12]
+        assert date(2026, 1, 12) in coordinator._convert_skip[statistic_id]
+
+        days, mock_add = await self._convert(
+            coordinator, mock_power_service, rows, daily
+        )
+        assert days == [11, 10]
+        assert mock_add.call_count == 2
+        assert statistic_id in coordinator._convert_done
+
     async def test_catch_up_waits_longer_after_a_conversion_error(
         self, hass: HomeAssistant, make_config_entry
     ):

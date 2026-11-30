@@ -811,7 +811,10 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
             try:
                 readings = await self.client.get_daily_usage(service, midnight)
-            except MyTPUError as err:
+            except (MyTPUError, TimeoutError) as err:
+                # A timeout is not a MyTPUError, but it has to be counted like
+                # one: otherwise a day whose request always hangs fails every
+                # refresh on the same day and the conversion never moves on.
                 _LOGGER.warning(
                     "Could not fetch interval data to convert %s on %s: %s",
                     statistic_id,
