@@ -159,7 +159,7 @@ class MyTPUAuth:
             result = await resp.json()
 
             if "access_token" not in result:
-                raise AuthError(f"No access token in response: {result}")
+                raise AuthError(f"No access token in response (keys: {sorted(result)})")
 
             expires_in = result.get("expires_in", 3600)
             user_info = result.get("user", {})
@@ -307,8 +307,12 @@ class MyTPUAuth:
             result = await resp.json()
 
             if "access_token" not in result:
-                _LOGGER.error("No access token in refresh response: %s", result)
-                raise AuthError(f"No access token in refresh response: {result}")
+                _LOGGER.error(
+                    "No access token in refresh response (keys: %s)", sorted(result)
+                )
+                raise AuthError(
+                    f"No access token in refresh response (keys: {sorted(result)})"
+                )
 
             expires_in = result.get("expires_in", 3600)
             # Keep the same customer_id and refresh_token if not provided
