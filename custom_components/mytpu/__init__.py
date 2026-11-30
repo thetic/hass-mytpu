@@ -80,6 +80,9 @@ HISTORY_CONVERT_DAYS = 90
 # readings add up to it, so the running sum after that day does not move.
 HISTORY_CONVERT_REL_TOL = 1e-3
 HISTORY_CONVERT_ABS_TOL = 0.0015
+# A day whose interval data can't be fetched is left daily after this many
+# failed attempts, so one bad day doesn't hold up the rest.
+HISTORY_CONVERT_MAX_FAILURES = 2
 # MyTPU's CDN blocks clients that send too many requests. After a block, stop
 # for this long, doubling on each further block up to the maximum.
 BLOCKED_BACKOFF_SECONDS = 300
@@ -202,6 +205,13 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._convert_pending: set[str] = set()
         self._convert_done: set[str] = set()
         self._convert_skip: dict[str, set[date]] = {}
+        self._convert_failures: dict[tuple[str, date], int] = {}
+        # Statistics whose last conversion pass hit an error: the catch-up
+        # refresh waits longer before trying again.
+        self._convert_retry: set[str] = set()
+        # Hourly -> daily: the result of finishing a part-recorded hourly day,
+        # keyed by the last statistic it was worked out from.
+        self._collapsed: dict[str, tuple[float, tuple[float, float]]] = {}
         self._cancel_catch_up: CALLBACK_TYPE | None = None
 
         # Parse service configs from JSON
@@ -268,14 +278,18 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         )
         return delay
 
-    def _schedule_catch_up(
-        self, delay: float = BACKFILL_CATCH_UP_DELAY_SECONDS
-    ) -> None:
+    def _schedule_catch_up(self, delay: float | None = None) -> None:
         """Refresh again soon while an interval backlog remains."""
         if not (self._backlog or self._convert_pending):
             return
         if self._cancel_catch_up is not None:
             return
+        if delay is None:
+            delay = (
+                BACKFILL_RETRY_DELAY_SECONDS
+                if self._convert_retry
+                else BACKFILL_CATCH_UP_DELAY_SECONDS
+            )
 
         async def _catch_up(_now: datetime) -> None:
             self._cancel_catch_up = None
@@ -350,12 +364,17 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             return latest
         return await self._fetch_daily_statistics(service, stat_type)
 
-    async def _read_statistics(self, statistic_id: str) -> list[Any]:
-        """Return every recorded statistic row (oldest first) with state and sum."""
+    async def _read_statistics(
+        self, statistic_id: str, start: datetime | None = None
+    ) -> list[Any]:
+        """Return recorded statistic rows (oldest first) with state and sum.
+
+        All of them, or those from ``start`` on.
+        """
         stats = await self.hass.async_add_executor_job(
             statistics_during_period,
             self.hass,
-            datetime(1970, 1, 1, tzinfo=UTC),
+            start or datetime(1970, 1, 1, tzinfo=UTC),
             None,
             {statistic_id},
             "hour",
@@ -398,11 +417,18 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         if last_stat_time and self._is_hourly_tail(last_stat_time, previous_stat_time):
             # Recorded in hourly mode: finish its last day as a daily statistic.
-            collapsed = await self._collapse_hourly_tail(
-                service, stat_type, statistic_id, last_stat_time, last_sum
-            )
-            if collapsed is None:
-                return None
+            # Finishing the day is done once; until the next day is published
+            # the newest rows are still those of that day.
+            memo = self._collapsed.get(statistic_id)
+            if memo is not None and memo[0] == last_stat_time:
+                collapsed = memo[1]
+            else:
+                collapsed = await self._collapse_hourly_tail(
+                    service, stat_type, statistic_id, last_stat_time, last_sum
+                )
+                if collapsed is None:
+                    return None
+                self._collapsed[statistic_id] = (last_stat_time, collapsed)
             last_sum, last_stat_time = collapsed
         elif self._needs_utc_migration(last_stat_time, previous_stat_time):
             _LOGGER.info("Migrating %s statistics to local-time timestamps", stat_type)
@@ -722,8 +748,9 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         statistic_id = self._statistic_id(service, stat_type)
         if statistic_id in self._convert_done:
             return
-        if self.data is None:
-            # First refresh: let setup finish, and convert on the catch-up.
+        if self.data is None or statistic_id in self._backlog:
+            # First refresh, or still catching up to today: convert afterwards,
+            # so the two do not each send requests at the same time.
             self._convert_pending.add(statistic_id)
             return
 
@@ -732,13 +759,22 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         oldest = today_local - timedelta(days=HISTORY_CONVERT_DAYS)
         skip = self._convert_skip.setdefault(statistic_id, set())
 
-        rows = await self._read_statistics(statistic_id)
+        rows = await self._read_statistics(
+            statistic_id, datetime(oldest.year, oldest.month, oldest.day, tzinfo=tz)
+        )
         by_day: dict[date, list[Any]] = {}
         previous_sum: dict[float, float] = {}
-        running = 0.0
+        running: float | None = None
         for row in rows:
-            previous_sum[row["start"]] = running
-            running = float(row.get("sum") or 0.0)
+            this_sum = float(row.get("sum") or 0.0)
+            # A daily row's sum is the one before it plus its own value, which
+            # gives the sum before the first row read.
+            previous_sum[row["start"]] = (
+                running
+                if running is not None
+                else this_sum - float(row.get("state") or 0.0)
+            )
+            running = this_sum
             by_day.setdefault(
                 datetime.fromtimestamp(row["start"], tz=tz).date(), []
             ).append(row)
@@ -770,6 +806,16 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     err,
                 )
                 failed = True
+                attempts = self._convert_failures.get((statistic_id, day), 0) + 1
+                self._convert_failures[(statistic_id, day)] = attempts
+                if attempts >= HISTORY_CONVERT_MAX_FAILURES:
+                    _LOGGER.warning(
+                        "Leaving %s on %s as a daily statistic after %d failures",
+                        statistic_id,
+                        day,
+                        attempts,
+                    )
+                    skip.add(day)
                 break
             total = self._to_statistics_unit(
                 stat_type, sum(r.consumption for r in readings)
@@ -796,9 +842,16 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 stat_type,
                 cumulative_sum=previous_sum[row["start"]],
                 last_stat_time=None,
+                # End the day on the sum the daily statistic had, exactly, so
+                # nothing after it changes.
+                end_sum=float(row.get("sum") or 0.0),
             )
             skip.add(day)  # handled; don't pick it up again this run
 
+        if failed:
+            self._convert_retry.add(statistic_id)
+        else:
+            self._convert_retry.discard(statistic_id)
         remaining = len(candidates) > MAX_BACKFILL_DAYS_PER_REFRESH
         if remaining or failed:
             self._convert_pending.add(statistic_id)
@@ -1112,8 +1165,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cumulative_sum: float = 0.0,
         last_stat_time: float | None = None,
         write_baseline: bool = False,
+        end_sum: float | None = None,
     ) -> Any | None:
         """Import 15-minute readings as hourly long-term statistics.
+
+        ``end_sum``, if given, is the running sum the last hour ends on, in
+        place of the one worked out from the readings.
 
         ``write_baseline`` should be True only for a true first import (no
         existing statistics at all); it adds a zero-sum row before the first
@@ -1182,6 +1239,9 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 )
             )
             last_written_reading = last_reading
+
+        if end_sum is not None and statistics:
+            statistics[-1]["sum"] = end_sum
 
         if statistics:
             async_add_external_statistics(self.hass, metadata, statistics)

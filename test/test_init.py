@@ -969,6 +969,45 @@ class TestTPUDataUpdateCoordinator:
         assert collapse[0]["sum"] == pytest.approx(100.0 + expected, rel=1e-6)
         assert collapse[1]["sum"] == pytest.approx(100.0 + expected, rel=1e-6)
 
+    async def test_daily_mode_collapses_a_part_recorded_day_only_once(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Until the next day is published, the day isn't looked up again."""
+        mock_client = AsyncMock()
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        day2 = self._local(2026, 1, 2)
+        rows = [
+            self._row(self._local(2026, 1, 1), 10.0, 100.0),
+            self._row(day2, 0.5, 100.5),
+            self._row(self._local(2026, 1, 2, 1), 0.5, 101.0),
+        ]
+        mock_client.get_usage = AsyncMock(
+            return_value=[
+                UsageReading(date=day2.astimezone(UTC), consumption=12.0, unit="KWH")
+            ]
+        )
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: rows[::-1][:2]},
+            ),
+            patch.object(
+                coordinator, "_read_statistics", new=AsyncMock(return_value=rows)
+            ) as read,
+            patch("custom_components.mytpu.async_add_external_statistics"),
+        ):
+            await coordinator._fetch_daily_statistics(mock_power_service, "energy")
+            calls = mock_client.get_usage.call_count
+            await coordinator._fetch_daily_statistics(mock_power_service, "energy")
+
+        # The first refresh looked the day up and then fetched what came after;
+        # the second only fetched what came after.
+        assert calls == 2
+        assert mock_client.get_usage.call_count == 3
+        read.assert_awaited_once()
+
     async def test_daily_mode_waits_for_unpublished_day_total(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
     ):
@@ -1253,6 +1292,116 @@ class TestTPUDataUpdateCoordinator:
             await coordinator._convert_daily_history(mock_power_service, "energy")
 
         read.assert_not_awaited()
+
+    async def test_convert_daily_history_waits_for_the_forward_backlog(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """No conversion requests while still catching up to today."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator.data = {}
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        coordinator._backlog.add(statistic_id)
+
+        with patch.object(coordinator, "_read_statistics", new=AsyncMock()) as read:
+            await coordinator._convert_daily_history(mock_power_service, "energy")
+
+        read.assert_not_awaited()
+        assert statistic_id in coordinator._convert_pending
+
+    async def test_convert_daily_history_gives_up_on_a_day_that_keeps_failing(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A day that errors twice is left daily, and the rest carry on."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator.data = {}
+        rows = self._daily_history([10, 11, 12])
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+
+        def daily(day: int):
+            return MyTPUError("500") if day == 12 else self._day_readings(day, 10.0)
+
+        days, _ = await self._convert(coordinator, mock_power_service, rows, daily)
+        assert days == [12]
+        assert statistic_id in coordinator._convert_retry
+
+        days, mock_add = await self._convert(
+            coordinator, mock_power_service, rows, daily
+        )
+        assert days == [12]  # the second failure
+        assert date(2026, 1, 12) in coordinator._convert_skip[statistic_id]
+
+        days, mock_add = await self._convert(
+            coordinator, mock_power_service, rows, daily
+        )
+        assert days == [11, 10]
+        assert mock_add.call_count == 2
+        assert statistic_id not in coordinator._convert_retry
+        assert statistic_id in coordinator._convert_done
+
+    async def test_catch_up_waits_longer_after_a_conversion_error(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._convert_pending.add("mytpu:p_x_energy")
+
+        for retry, expected in (
+            (True, BACKFILL_RETRY_DELAY_SECONDS),
+            (False, BACKFILL_CATCH_UP_DELAY_SECONDS),
+        ):
+            coordinator._cancel_catch_up = None
+            coordinator._convert_retry = {"mytpu:p_x_energy"} if retry else set()
+            with patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later:
+                coordinator._schedule_catch_up()
+            assert mock_later.call_args.args[1] == expected
+
+    async def test_convert_daily_history_ends_each_day_on_the_original_sum(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A small difference in the day's total must not move the sums after it."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator.data = {}
+        rows = self._daily_history([10])  # day total 10.0, ends on sum 10.0
+
+        # The readings come to 10.004: inside the tolerance, not equal.
+        _, mock_add = await self._convert(
+            coordinator,
+            mock_power_service,
+            rows,
+            lambda day: self._day_readings(day, 10.004),
+        )
+
+        written = mock_add.call_args.args[2]
+        assert written[-1]["sum"] == 10.0
+
+    async def test_convert_daily_history_reads_only_the_window(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Only the last 90 days are read; the first row's earlier sum is derived."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator.data = {}
+        # The row before this one is outside the window, so it isn't read.
+        rows = [self._row(self._local(2026, 1, 10), 10.0, 30.0)]
+
+        with (
+            patch.object(
+                coordinator, "_read_statistics", new=AsyncMock(return_value=rows)
+            ) as read,
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+            patch.object(
+                coordinator.client,
+                "get_daily_usage",
+                AsyncMock(return_value=self._day_readings(10, 10.0)),
+            ),
+        ):
+            self._clock(mock_dt, self._local(2026, 1, 20, 12))
+            await coordinator._convert_daily_history(mock_power_service, "energy")
+
+        assert read.call_args.args[1] == self._local(2025, 10, 22)
+        # The sum before the day was 30 - 10 = 20, so the day ends on 30.
+        assert mock_add.call_args.args[2][0]["sum"] == 30.0
 
     async def test_convert_daily_history_ignores_rows_not_at_midnight(
         self, hass: HomeAssistant, mock_power_service, make_config_entry
