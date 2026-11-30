@@ -116,7 +116,7 @@ class MyTPUClient:
         from_date: datetime | None = None,
         to_date: datetime | None = None,
     ) -> list[UsageReading]:
-        """Fetch usage data for a specific meter.
+        """Fetch daily usage data for a specific meter (monthly rollup endpoint).
 
         Args:
             service: The Service object containing meter details
@@ -124,7 +124,7 @@ class MyTPUClient:
             to_date: End date for data (default: today)
 
         Returns:
-            List of UsageReading objects
+            List of UsageReading objects with daily granularity
         """
         if self._account_context is None:
             await self.get_account_info()
@@ -166,6 +166,61 @@ class MyTPUClient:
             # once the meter reading is confirmed.
             if item.get("usageDate") and item.get("usageCategory") != "M":
                 readings.append(UsageReading.from_api_response(item))
+
+        return readings
+
+    async def get_daily_usage(
+        self,
+        service: Service,
+        day: datetime,
+    ) -> list[UsageReading]:
+        """Fetch 15-minute interval usage data for a single day.
+
+        Calls the ``/rest/usage/month/day`` endpoint which returns readings at
+        15-minute resolution for the given calendar day (local time).
+
+        Args:
+            service: The Service object containing meter details.
+            day: The local calendar date to fetch (time component is ignored).
+
+        Returns:
+            List of UsageReading objects with 15-minute granularity, ordered
+            chronologically.
+        """
+        if self._account_context is None:
+            await self.get_account_info()
+
+        # fromDate is 12:00 of the requested day; toDate is 11:59 of the same
+        # day — this is the range the production web UI sends for a single day.
+        from_date_str = day.strftime("%Y-%m-%d") + " 12:00"
+        to_date_str = day.strftime("%Y-%m-%d") + " 11:59"
+
+        data = {
+            "customerId": self._auth.customer_id,
+            "fromDate": from_date_str,
+            "toDate": to_date_str,
+            "meterNumber": service.meter_number,
+            "serviceNumber": service.service_number,
+            "serviceId": service.service_id,
+            "serviceType": service.service_type.value,
+            "accountContext": self._account_context,
+        }
+
+        # Add optional fields if available
+        if service.latitude:
+            data["latitude"] = service.latitude
+        if service.longitude:
+            data["longitude"] = service.longitude
+        if service.contract_number:
+            data["contractNum"] = service.contract_number
+
+        result = await self._request("POST", "/rest/usage/month/day", data)
+
+        history = result.get("history", [])
+        readings = []
+        for item in history:
+            if item.get("usageDate") and item.get("usageCategory") != "M":
+                readings.append(UsageReading.from_interval_response(item))
 
         return readings
 

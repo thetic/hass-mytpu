@@ -71,7 +71,11 @@ class TPUSensor(CoordinatorEntity[TPUDataUpdateCoordinator], SensorEntity):
 
     @property
     def native_value(self) -> float | None:
-        """Return the latest daily consumption."""
+        """Return the consumption of the latest reading.
+
+        With Record Hourly off this is the latest daily total. With it on, it is
+        the latest 15-minute interval reading, not a daily or hourly total.
+        """
         if self.coordinator.data and self._service_type in self.coordinator.data:
             return self.coordinator.data[self._service_type]["consumption"]
         return None

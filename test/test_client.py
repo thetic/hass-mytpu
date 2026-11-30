@@ -470,6 +470,131 @@ class TestMyTPUClient:
                     assert readings[0].date == datetime(2026, 1, 1, 8, 0, tzinfo=UTC)
                     assert readings[0].consumption == 25.5
 
+    async def test_get_daily_usage_success(
+        self, mock_power_service, mock_account_info, mock_daily_interval_response
+    ):
+        """Test successful 15-minute interval data retrieval for a single day."""
+        auth = MyTPUAuth()
+        client = MyTPUClient(auth)
+        client._account_context = mock_account_info["accountContext"]
+
+        with patch.object(
+            client._auth, "get_token", new=AsyncMock(return_value="test_token")
+        ):
+            client._auth._token = TokenInfo(
+                access_token="test",
+                refresh_token="refresh",
+                expires_at=9999999999,
+                customer_id="CUST123",
+            )
+            async with client:
+                with aioresponses() as m:
+                    m.post(
+                        f"{BASE_URL}/rest/usage/month/day",
+                        status=200,
+                        payload=mock_daily_interval_response,
+                    )
+
+                    day = datetime(2026, 1, 1)
+                    readings = await client.get_daily_usage(mock_power_service, day)
+
+                    assert len(readings) == 3
+                    # 2026-01-01 00:15 PST (UTC-8) → 08:15 UTC
+                    assert readings[0].date == datetime(2026, 1, 1, 8, 15, tzinfo=UTC)
+                    assert readings[0].consumption == 0.652
+                    assert readings[0].unit == "KWH"
+                    assert readings[0].kvarh == 0.115
+                    assert readings[0].interval_type == "15"
+                    assert readings[1].date == datetime(2026, 1, 1, 8, 30, tzinfo=UTC)
+                    assert readings[1].consumption == 0.462
+                    assert readings[2].date == datetime(2026, 1, 1, 8, 45, tzinfo=UTC)
+                    assert readings[2].consumption == 0.179
+
+    async def test_get_daily_usage_fetches_account_info_if_needed(
+        self, mock_power_service, mock_account_info, mock_daily_interval_response
+    ):
+        """Test that get_daily_usage fetches account info if not cached."""
+        auth = MyTPUAuth()
+        client = MyTPUClient(auth)
+
+        with patch.object(
+            client._auth, "get_token", new=AsyncMock(return_value="test_token")
+        ):
+            client._auth._token = TokenInfo(
+                access_token="test",
+                refresh_token="refresh",
+                expires_at=9999999999,
+                customer_id="CUST123",
+            )
+            async with client:
+                with aioresponses() as m:
+                    m.post(
+                        f"{BASE_URL}/rest/account/customer/",
+                        status=200,
+                        payload=mock_account_info,
+                    )
+                    m.post(
+                        f"{BASE_URL}/rest/usage/month/day",
+                        status=200,
+                        payload=mock_daily_interval_response,
+                    )
+
+                    readings = await client.get_daily_usage(
+                        mock_power_service, datetime(2026, 1, 1)
+                    )
+
+                    assert client._account_context is not None
+                    assert len(readings) == 3
+
+    async def test_get_daily_usage_filters_monthly_placeholders(
+        self, mock_power_service, mock_account_info
+    ):
+        """Test that M-category entries are filtered from interval responses."""
+        response = {
+            "history": [
+                {
+                    "usageDate": "2026-01-01 00:15",
+                    "usageConsumptionValue": 0.5,
+                    "uom": "KWH",
+                    "usageCategory": "D",
+                },
+                {
+                    "usageDate": "2026-01-01 00:30",
+                    "usageConsumptionValue": 0.0,
+                    "uom": "KWH",
+                    "usageCategory": "M",
+                },
+            ]
+        }
+
+        auth = MyTPUAuth()
+        client = MyTPUClient(auth)
+        client._account_context = mock_account_info["accountContext"]
+
+        with patch.object(
+            client._auth, "get_token", new=AsyncMock(return_value="test_token")
+        ):
+            client._auth._token = TokenInfo(
+                access_token="test",
+                refresh_token="refresh",
+                expires_at=9999999999,
+                customer_id="CUST123",
+            )
+            async with client:
+                with aioresponses() as m:
+                    m.post(
+                        f"{BASE_URL}/rest/usage/month/day",
+                        status=200,
+                        payload=response,
+                    )
+
+                    readings = await client.get_daily_usage(
+                        mock_power_service, datetime(2026, 1, 1)
+                    )
+
+                    assert len(readings) == 1
+                    assert readings[0].consumption == 0.5
+
     async def test_async_login(self):
         """Test async_login delegates to auth.async_login."""
         auth = MyTPUAuth()

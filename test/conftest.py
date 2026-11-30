@@ -248,7 +248,7 @@ def mock_account_info():
 
 @pytest.fixture
 def mock_usage_response():
-    """Return mock usage data response."""
+    """Return mock daily (monthly-rollup) usage data response."""
     return {
         "history": [
             {
@@ -269,6 +269,48 @@ def mock_usage_response():
                 "usageLowTemp": 35.0,
             },
         ],
+    }
+
+
+@pytest.fixture
+def mock_daily_interval_response():
+    """Return mock 15-minute interval usage data response for a single day."""
+    return {
+        "status": "Ok",
+        "statusCode": "200",
+        "history": [
+            {
+                "usageDate": "2026-01-01 00:15",
+                "usageConsumptionValue": 0.652,
+                "uom": "KWH",
+                "usageCategory": "D",
+                "usageHighTemp": 39.0,
+                "usageLowTemp": 39.0,
+                "kVArh": "0.115",
+                "intervalType": "15",
+            },
+            {
+                "usageDate": "2026-01-01 00:30",
+                "usageConsumptionValue": 0.462,
+                "uom": "KWH",
+                "usageCategory": "D",
+                "usageHighTemp": 39.0,
+                "usageLowTemp": 39.0,
+                "kVArh": "0.111",
+                "intervalType": "15",
+            },
+            {
+                "usageDate": "2026-01-01 00:45",
+                "usageConsumptionValue": 0.179,
+                "uom": "KWH",
+                "usageCategory": "D",
+                "usageHighTemp": 39.0,
+                "usageLowTemp": 39.0,
+                "kVArh": "0.037",
+                "intervalType": "15",
+            },
+        ],
+        "commercial": "N",
     }
 
 

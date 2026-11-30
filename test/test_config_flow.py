@@ -15,12 +15,14 @@ from custom_components.mytpu.auth import AuthError
 from custom_components.mytpu.config_flow import (
     CannotConnect,
     InvalidAuth,
+    TPUConfigFlow,
     TPUOptionsFlow,
     ValidationResult,
     validate_and_fetch_services,
 )
 from custom_components.mytpu.const import (
     CONF_POWER_SERVICE,
+    CONF_RECORD_HOURLY,
     CONF_TOKEN_DATA,
     CONF_UPDATE_INTERVAL_HOURS,
     CONF_WATER_SERVICE,
@@ -779,8 +781,35 @@ class TestTPUConfigFlow:
             assert result["errors"] == {"base": "unknown"}
 
 
+def _options_flow(hass: HomeAssistant, entry: MockConfigEntry) -> TPUOptionsFlow:
+    """Return an options flow bound to ``entry`` the way Home Assistant does it.
+
+    The flow reads its entry through ``self.config_entry``, which looks the
+    entry up by the flow handler.
+    """
+    entry.add_to_hass(hass)
+    flow = TPUOptionsFlow()
+    flow.hass = hass
+    flow.handler = entry.entry_id
+    return flow
+
+
 class TestTPUOptionsFlow:
     """Test TPU options flow."""
+
+    async def test_options_flow_reloads_entry_itself(self, hass: HomeAssistant):
+        """The options flow reloads the entry, so no update listener is needed."""
+        from homeassistant.config_entries import OptionsFlowWithReload
+
+        mock_config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id="test_options_reload",
+            data={CONF_USERNAME: "user"},
+        )
+        flow = TPUConfigFlow.async_get_options_flow(mock_config_entry)
+
+        assert isinstance(flow, TPUOptionsFlow)
+        assert isinstance(flow, OptionsFlowWithReload)
 
     async def test_options_flow_init(self, hass: HomeAssistant):
         """Test the initialization of the options flow."""
@@ -790,7 +819,7 @@ class TestTPUOptionsFlow:
             data={CONF_USERNAME: "user"},
             options={CONF_UPDATE_INTERVAL_HOURS: 5},
         )
-        flow = TPUOptionsFlow(mock_config_entry)
+        flow = _options_flow(hass, mock_config_entry)
 
         result = await flow.async_step_init()
         assert result["type"] == FlowResultType.FORM
@@ -819,7 +848,7 @@ class TestTPUOptionsFlow:
             data={CONF_USERNAME: "user"},
             options={CONF_UPDATE_INTERVAL_HOURS: 5},
         )
-        flow = TPUOptionsFlow(mock_config_entry)
+        flow = _options_flow(hass, mock_config_entry)
 
         result = await flow.async_step_init(user_input={CONF_UPDATE_INTERVAL_HOURS: 10})
 
@@ -828,3 +857,58 @@ class TestTPUOptionsFlow:
         assert (
             mock_config_entry.options[CONF_UPDATE_INTERVAL_HOURS] == 5
         )  # Original entry options should not change yet
+
+    async def test_options_flow_record_hourly_default_false(self, hass: HomeAssistant):
+        """Record Hourly defaults to off when the option has never been set."""
+        mock_config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id="test_record_hourly_default",
+            data={CONF_USERNAME: "user"},
+        )
+        flow = _options_flow(hass, mock_config_entry)
+
+        result = await flow.async_step_init()
+
+        key = next(
+            k
+            for k in result["data_schema"].schema
+            if isinstance(k, vol.Optional) and k.schema == CONF_RECORD_HOURLY
+        )
+        assert key.default() is False
+
+    async def test_options_flow_record_hourly_uses_stored_value(
+        self, hass: HomeAssistant
+    ):
+        """Record Hourly shows the stored option value as its default."""
+        mock_config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id="test_record_hourly_stored",
+            data={CONF_USERNAME: "user"},
+            options={CONF_RECORD_HOURLY: True},
+        )
+        flow = _options_flow(hass, mock_config_entry)
+
+        result = await flow.async_step_init()
+
+        key = next(
+            k
+            for k in result["data_schema"].schema
+            if isinstance(k, vol.Optional) and k.schema == CONF_RECORD_HOURLY
+        )
+        assert key.default() is True
+
+    async def test_options_flow_saves_record_hourly(self, hass: HomeAssistant):
+        """Submitting the form stores the Record Hourly toggle."""
+        mock_config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id="test_record_hourly_save",
+            data={CONF_USERNAME: "user"},
+        )
+        flow = _options_flow(hass, mock_config_entry)
+
+        result = await flow.async_step_init(
+            user_input={CONF_UPDATE_INTERVAL_HOURS: 1, CONF_RECORD_HOURLY: True}
+        )
+
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        assert result["data"][CONF_RECORD_HOURLY] is True
