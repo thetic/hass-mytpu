@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 from datetime import UTC, date, datetime, timedelta
 from functools import partial
@@ -72,6 +73,13 @@ BACKFILL_CATCH_UP_DELAY_SECONDS = 30
 # Longer pause before retrying after a failed refresh, so a struggling server
 # is not hammered while the backlog is still being worked through.
 BACKFILL_RETRY_DELAY_SECONDS = 60
+# When Record Hourly is on, daily statistics from this many days back are
+# converted to hourly ones (a few days per refresh, newest first).
+HISTORY_CONVERT_DAYS = 90
+# A day's daily statistic is only replaced by hourly ones when its 15-minute
+# readings add up to it, so the running sum after that day does not move.
+HISTORY_CONVERT_REL_TOL = 1e-3
+HISTORY_CONVERT_ABS_TOL = 0.0015
 # MyTPU's CDN blocks clients that send too many requests. After a block, stop
 # for this long, doubling on each further block up to the maximum.
 BLOCKED_BACKOFF_SECONDS = 300
@@ -188,6 +196,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # restart simply rescans from the newest recorded statistic.
         self._resume_from: dict[str, date] = {}
         self._backlog: set[str] = set()
+        # Daily-to-hourly history conversion: statistics still to convert,
+        # ones fully handled, and days whose readings did not match the stored
+        # daily total (left as daily). In memory only; a restart re-checks.
+        self._convert_pending: set[str] = set()
+        self._convert_done: set[str] = set()
+        self._convert_skip: dict[str, set[date]] = {}
         self._cancel_catch_up: CALLBACK_TYPE | None = None
 
         # Parse service configs from JSON
@@ -258,7 +272,9 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self, delay: float = BACKFILL_CATCH_UP_DELAY_SECONDS
     ) -> None:
         """Refresh again soon while an interval backlog remains."""
-        if not self._backlog or self._cancel_catch_up is not None:
+        if not (self._backlog or self._convert_pending):
+            return
+        if self._cancel_catch_up is not None:
             return
 
         async def _catch_up(_now: datetime) -> None:
@@ -329,8 +345,24 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Fetch and import statistics using the configured recording mode."""
         await self._ensure_statistics_unit(service, stat_type)
         if self.record_hourly:
-            return await self._fetch_interval_statistics(service, stat_type)
+            latest = await self._fetch_interval_statistics(service, stat_type)
+            await self._convert_daily_history(service, stat_type)
+            return latest
         return await self._fetch_daily_statistics(service, stat_type)
+
+    async def _read_statistics(self, statistic_id: str) -> list[Any]:
+        """Return every recorded statistic row (oldest first) with state and sum."""
+        stats = await self.hass.async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            datetime(1970, 1, 1, tzinfo=UTC),
+            None,
+            {statistic_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+        return sorted(stats.get(statistic_id, []), key=lambda s: s["start"])
 
     async def _get_last_records(self, statistic_id: str, count: int = 2) -> list[Any]:
         """Return the last ``count`` recorded statistics, oldest first.
@@ -364,16 +396,30 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if len(records) > 1:
                 previous_stat_time = records[-2].get("start")
 
-        if self._needs_utc_migration(last_stat_time, previous_stat_time):
+        if last_stat_time and self._is_hourly_tail(last_stat_time, previous_stat_time):
+            # Recorded in hourly mode: finish its last day as a daily statistic.
+            collapsed = await self._collapse_hourly_tail(
+                service, stat_type, statistic_id, last_stat_time, last_sum
+            )
+            if collapsed is None:
+                return None
+            last_sum, last_stat_time = collapsed
+        elif self._needs_utc_migration(last_stat_time, previous_stat_time):
             _LOGGER.info("Migrating %s statistics to local-time timestamps", stat_type)
             last_sum, last_stat_time = await self._migrate_statistics(
                 statistic_id, service, stat_type
             )
 
         if last_stat_time:
-            from_date = (
-                datetime.fromtimestamp(last_stat_time, tz=UTC) + timedelta(days=1)
-            ).replace(hour=0, minute=0, second=0, microsecond=0)
+            # Resume on the local day after the last statistic. Hourly
+            # statistics can end late in the day, so this is not simply the
+            # next UTC day.
+            last_day = datetime.fromtimestamp(
+                last_stat_time, tz=dt_util.DEFAULT_TIME_ZONE
+            ).date() + timedelta(days=1)
+            from_date = datetime(
+                last_day.year, last_day.month, last_day.day, tzinfo=UTC
+            )
         else:
             from_date = datetime.now(UTC) - timedelta(days=90)
 
@@ -556,6 +602,216 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         return last_imported
 
+    @staticmethod
+    def _is_hourly_tail(
+        last_stat_time: float, previous_stat_time: float | None
+    ) -> bool:
+        """Return True if the newest statistic was recorded in hourly mode.
+
+        Daily statistics sit at local midnight, a day apart. A newest statistic
+        at any other time of day, or one an hour after the one before it, is
+        hourly.
+        """
+        last_local = datetime.fromtimestamp(
+            last_stat_time, tz=dt_util.DEFAULT_TIME_ZONE
+        )
+        if (last_local.hour, last_local.minute) != (0, 0):
+            # Hourly, unless this is the old UTC-midnight format.
+            last_utc = datetime.fromtimestamp(last_stat_time, tz=UTC)
+            return not (
+                last_utc.hour == 0
+                and last_utc.minute == 0
+                and (
+                    previous_stat_time is None
+                    or datetime.fromtimestamp(previous_stat_time, tz=UTC).hour == 0
+                )
+            )
+        return (
+            previous_stat_time is not None
+            and last_stat_time - previous_stat_time == 3600
+        )
+
+    async def _collapse_hourly_tail(
+        self,
+        service: Service,
+        stat_type: str,
+        statistic_id: str,
+        last_stat_time: float,
+        last_sum: float,
+    ) -> tuple[float, float] | None:
+        """Turn a part-recorded last hourly day into one daily statistic.
+
+        Daily mode would otherwise resume on the next day and leave the rest of
+        that day uncounted. The day's total comes from the daily rollup; it is
+        written at local midnight like any daily statistic, and the day's other
+        hourly rows are set to zero at the same running sum, so the sum never
+        goes backwards.
+
+        Returns (sum, time) to resume from, or None if the day's total is not
+        published yet. A day that was fully recorded hourly is left as is.
+        """
+        tz = dt_util.DEFAULT_TIME_ZONE
+        last_local = datetime.fromtimestamp(last_stat_time, tz=tz)
+        day = last_local.date()
+        if (last_local + timedelta(hours=1)).date() != day:
+            return last_sum, last_stat_time
+
+        midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
+        readings = await self.client.get_usage(
+            service, from_date=midnight.astimezone(UTC)
+        )
+        total_reading = next(
+            (r for r in readings if r.date.astimezone(tz).date() == day), None
+        )
+        if total_reading is None:
+            _LOGGER.debug(
+                "Daily total for %s on %s is not published yet; waiting",
+                statistic_id,
+                day,
+            )
+            return None
+
+        rows = await self._read_statistics(statistic_id)
+        midnight_ts = midnight.timestamp()
+        previous_sum = 0.0
+        day_starts: list[float] = []
+        for row in rows:
+            if row["start"] < midnight_ts:
+                previous_sum = float(row.get("sum") or 0.0)
+            elif datetime.fromtimestamp(row["start"], tz=tz).date() == day:
+                day_starts.append(row["start"])
+
+        day_total = self._to_statistics_unit(stat_type, total_reading.consumption)
+        new_sum = previous_sum + day_total
+        statistics = [
+            StatisticData(
+                start=dt_util.as_utc(midnight),
+                state=day_total,
+                sum=new_sum,
+            )
+        ]
+        statistics.extend(
+            StatisticData(
+                start=datetime.fromtimestamp(start, tz=UTC), state=0.0, sum=new_sum
+            )
+            for start in sorted(day_starts)
+            if start != midnight_ts
+        )
+        _LOGGER.info(
+            "Switching %s from hourly to daily: recorded %s as one daily statistic",
+            statistic_id,
+            day,
+        )
+        async_add_external_statistics(
+            self.hass,
+            self._build_metadata(service, stat_type, statistic_id),
+            statistics,
+        )
+        return new_sum, midnight_ts
+
+    async def _convert_daily_history(self, service: Service, stat_type: str) -> None:
+        """Convert earlier daily statistics to hourly, walking back 90 days.
+
+        Switching Record Hourly on leaves the earlier history as one statistic
+        per day. This replaces those days with hourly statistics, newest first
+        and a few days per refresh, so history does not have to be deleted. A
+        day is only converted when its 15-minute readings add up to the stored
+        daily total; otherwise (a DST day, say, where MyTPU returns a short
+        day) it stays daily, so the running sum after it is unchanged.
+        """
+        statistic_id = self._statistic_id(service, stat_type)
+        if statistic_id in self._convert_done:
+            return
+        if self.data is None:
+            # First refresh: let setup finish, and convert on the catch-up.
+            self._convert_pending.add(statistic_id)
+            return
+
+        tz = dt_util.DEFAULT_TIME_ZONE
+        today_local = datetime.now(tz).date()
+        oldest = today_local - timedelta(days=HISTORY_CONVERT_DAYS)
+        skip = self._convert_skip.setdefault(statistic_id, set())
+
+        rows = await self._read_statistics(statistic_id)
+        by_day: dict[date, list[Any]] = {}
+        previous_sum: dict[float, float] = {}
+        running = 0.0
+        for row in rows:
+            previous_sum[row["start"]] = running
+            running = float(row.get("sum") or 0.0)
+            by_day.setdefault(
+                datetime.fromtimestamp(row["start"], tz=tz).date(), []
+            ).append(row)
+
+        candidates: list[date] = []
+        for day, day_rows in by_day.items():
+            if not oldest <= day < today_local or day in skip or len(day_rows) != 1:
+                continue
+            row = day_rows[0]
+            local = datetime.fromtimestamp(row["start"], tz=tz)
+            if (local.hour, local.minute) != (0, 0):
+                continue
+            if not (row.get("state") or row.get("sum")):
+                continue  # the zero baseline row written before the first day
+            candidates.append(day)
+        candidates.sort(reverse=True)
+
+        failed = False
+        for day in candidates[:MAX_BACKFILL_DAYS_PER_REFRESH]:
+            row = by_day[day][0]
+            midnight = datetime(day.year, day.month, day.day, tzinfo=tz)
+            try:
+                readings = await self.client.get_daily_usage(service, midnight)
+            except MyTPUError as err:
+                _LOGGER.warning(
+                    "Could not fetch interval data to convert %s on %s: %s",
+                    statistic_id,
+                    day,
+                    err,
+                )
+                failed = True
+                break
+            total = self._to_statistics_unit(
+                stat_type, sum(r.consumption for r in readings)
+            )
+            if not readings or not math.isclose(
+                total,
+                float(row.get("state") or 0.0),
+                rel_tol=HISTORY_CONVERT_REL_TOL,
+                abs_tol=HISTORY_CONVERT_ABS_TOL,
+            ):
+                _LOGGER.info(
+                    "Leaving %s on %s as a daily statistic: readings add up to "
+                    "%s, not %s",
+                    statistic_id,
+                    day,
+                    total,
+                    row.get("state"),
+                )
+                skip.add(day)
+                continue
+            await self._import_statistics(
+                service,
+                readings,
+                stat_type,
+                cumulative_sum=previous_sum[row["start"]],
+                last_stat_time=None,
+            )
+            skip.add(day)  # handled; don't pick it up again this run
+
+        remaining = len(candidates) > MAX_BACKFILL_DAYS_PER_REFRESH
+        if remaining or failed:
+            self._convert_pending.add(statistic_id)
+            if remaining:
+                _LOGGER.info(
+                    "Converted daily history for %s to hourly back to %s; more to go",
+                    statistic_id,
+                    day,
+                )
+        else:
+            self._convert_pending.discard(statistic_id)
+            self._convert_done.add(statistic_id)
+
     async def _earliest_available_date(self, service: Service) -> date | None:
         """Return the earliest calendar date available for interval import.
 
@@ -735,20 +991,6 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         return VolumeConverter.convert(
             value, UnitOfVolume.CENTUM_CUBIC_FEET, self.water_unit
         )
-
-    async def _read_statistics(self, statistic_id: str) -> list[Any]:
-        """Return every recorded statistic row (oldest first) with state and sum."""
-        stats = await self.hass.async_add_executor_job(
-            statistics_during_period,
-            self.hass,
-            datetime(1970, 1, 1, tzinfo=UTC),
-            None,
-            {statistic_id},
-            "hour",
-            None,
-            {"state", "sum"},
-        )
-        return sorted(stats.get(statistic_id, []), key=lambda s: s["start"])
 
     async def _ensure_statistics_unit(self, service: Service, stat_type: str) -> None:
         """Convert stored water statistics when the configured unit changes.

@@ -85,12 +85,10 @@ When you change the unit, the water statistics already recorded are converted in
 
 #### Switching modes
 
-Both modes write to the same statistics, so changing the option on an existing install mixes daily and hourly values in one history.
+Both modes write to the same statistics, and you can switch at any time without deleting anything. The running totals carry on without a gap or a double count.
 
-- **Daily → hourly:** the last daily statistic is replaced by that day's hourly values, so the day is not counted twice. Earlier history stays daily.
-- **Hourly → daily:** the rest of the last hourly day is skipped, so that one day is under-counted.
-
-For a clean history, delete the meter's statistics in **Developer Tools** → **Statistics** before switching, and let the integration backfill. The first-run backfill is limited to 90 days in daily mode and 7 days in hourly mode.
+- **Daily → hourly:** the integration first catches up to today in hourly values. It then works back through the previous 90 days, newest first and a few days per update, replacing each daily statistic with that day's hourly values. A day is only replaced when its 15-minute readings add up to the stored daily total. A day that does not match (the day clocks go back, for example, when MyTPU returns a short day) stays a daily statistic. Days older than 90 days stay daily.
+- **Hourly → daily:** a day that was only part recorded hourly is finished as one daily statistic, using MyTPU's daily total once it is published (until then, no new daily statistics are added). Its other hourly values are set to zero at the same running total. Days recorded hourly stay hourly.
 
 ## Troubleshooting
 
