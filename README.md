@@ -65,6 +65,9 @@ MyTPU reports water in CCF (hundred cubic feet), and the Energy dashboard shows 
 
 When you change the unit, the water statistics already recorded are converted in one step, and the running totals carry on from the converted values, so nothing needs deleting. Changing it back converts again. The water sensor keeps reporting in CCF, and Home Assistant converts its display to your unit system.
 
+> [!NOTE]
+> If you entered a fixed water price in the Energy dashboard, it stays a price per the *old* unit. A price of 5.00 per CCF would then mean 5.00 per gallon. Update the price after you change the unit.
+
 ### Record Hourly
 
 **Off (default).** The integration records one statistic per day. On the first run it looks back up to 90 days, and after that it picks up each new day as MyTPU publishes it.
