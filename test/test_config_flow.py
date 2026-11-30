@@ -916,3 +916,65 @@ class TestTPUOptionsFlow:
 
         assert result["type"] == FlowResultType.CREATE_ENTRY
         assert result["data"][CONF_RECORD_HOURLY] is True
+
+
+class TestWaterUnitOption:
+    """The water statistics unit option in the options flow."""
+
+    @staticmethod
+    def _entry(options=None, with_water=True):
+        data = {CONF_USERNAME: "user"}
+        if with_water:
+            data["water_service"] = json.dumps({"service_id": "1"})
+        return MockConfigEntry(
+            domain=DOMAIN,
+            unique_id=f"water_unit_{with_water}_{options}",
+            data=data,
+            options=options or {},
+        )
+
+    @staticmethod
+    def _key(schema, name):
+        return next(
+            (
+                k
+                for k in schema.schema
+                if isinstance(k, vol.Optional) and k.schema == name
+            ),
+            None,
+        )
+
+    async def test_hidden_without_a_water_service(self, hass: HomeAssistant):
+        flow = _options_flow(hass, self._entry(with_water=False))
+        result = await flow.async_step_init()
+        assert result["data_schema"] is not None
+        assert self._key(result["data_schema"], "water_unit") is None
+
+    async def test_defaults_to_ccf(self, hass: HomeAssistant):
+        flow = _options_flow(hass, self._entry())
+        result = await flow.async_step_init()
+        assert result["data_schema"] is not None
+        key = self._key(result["data_schema"], "water_unit")
+        assert key is not None
+        assert key.default() == "CCF"
+
+    async def test_shows_stored_value(self, hass: HomeAssistant):
+        flow = _options_flow(hass, self._entry({"water_unit": "gal"}))
+        result = await flow.async_step_init()
+        assert result["data_schema"] is not None
+        key = self._key(result["data_schema"], "water_unit")
+        assert key is not None
+        assert key.default() == "gal"
+
+    async def test_saves_and_validates_unit(self, hass: HomeAssistant):
+        flow = _options_flow(hass, self._entry())
+        form = await flow.async_step_init()
+        assert form["data_schema"] is not None
+
+        with pytest.raises(vol.Invalid):
+            form["data_schema"]({"water_unit": "bushels"})
+        values = form["data_schema"]({"water_unit": "gal"})
+        result = await flow.async_step_init(user_input=values)
+
+        assert result["type"] == FlowResultType.CREATE_ENTRY
+        assert result["data"]["water_unit"] == "gal"

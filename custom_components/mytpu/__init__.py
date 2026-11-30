@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import UTC, date, datetime, timedelta
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -19,6 +20,7 @@ from homeassistant.components.recorder.models import (
 from homeassistant.components.recorder.statistics import (
     async_add_external_statistics,
     get_last_statistics,
+    get_metadata,
     statistics_during_period,
 )
 from homeassistant.components.recorder.util import get_instance
@@ -34,6 +36,7 @@ from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import VolumeConverter
 
 from .auth import AuthError, MyTPUAuth, ServerError
 from .client import MyTPUClient, MyTPUError
@@ -43,8 +46,10 @@ from .const import (
     CONF_TOKEN_DATA,
     CONF_UPDATE_INTERVAL_HOURS,
     CONF_WATER_SERVICE,
+    CONF_WATER_UNIT,
     DEFAULT_RECORD_HOURLY,
     DEFAULT_UPDATE_INTERVAL_HOURS,
+    DEFAULT_WATER_UNIT,
     DOMAIN,
 )
 from .models import Service, ServiceType
@@ -158,6 +163,13 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.record_hourly: bool = config_entry.options.get(
             CONF_RECORD_HOURLY, DEFAULT_RECORD_HOURLY
         )
+
+        # The unit water statistics are recorded in (MyTPU reports CCF).
+        self.water_unit: str = config_entry.options.get(
+            CONF_WATER_UNIT, DEFAULT_WATER_UNIT
+        )
+        # Statistics whose stored unit has been checked against water_unit.
+        self._unit_checked: set[str] = set()
 
         # Interval-mode backlog state. ``_resume_from`` records the first day
         # still to fetch for a statistic once a chunk has been imported, so an
@@ -274,6 +286,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _fetch_statistics(self, service: Service, stat_type: str) -> Any | None:
         """Fetch and import statistics using the configured recording mode."""
+        await self._ensure_statistics_unit(service, stat_type)
         if self.record_hourly:
             return await self._fetch_interval_statistics(service, stat_type)
         return await self._fetch_daily_statistics(service, stat_type)
@@ -643,35 +656,15 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         get_instance(self.hass).async_clear_statistics([statistic_id])
 
-        if stat_type == "energy":
-            metadata = StatisticMetaData(
-                mean_type=StatisticMeanType.NONE,
-                has_sum=True,
-                name=f"TPU Energy {service.display_meter_number}",
-                source=DOMAIN,
-                statistic_id=statistic_id,
-                unit_class="energy",
-                unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
-            )
-        else:
-            metadata = StatisticMetaData(
-                mean_type=StatisticMeanType.NONE,
-                has_sum=True,
-                name=f"TPU Water {service.display_meter_number}",
-                source=DOMAIN,
-                statistic_id=statistic_id,
-                unit_class="volume",
-                unit_of_measurement=UnitOfVolume.CENTUM_CUBIC_FEET,
-            )
+        metadata = self._build_metadata(service, stat_type, statistic_id)
 
         async_add_external_statistics(self.hass, metadata, corrected)
 
         last = corrected[-1]
         return float(last["sum"] or 0.0), last["start"].timestamp()
 
-    @staticmethod
     def _build_metadata(
-        service: Service, stat_type: str, statistic_id: str
+        self, service: Service, stat_type: str, statistic_id: str
     ) -> StatisticMetaData:
         """Return recorder metadata for an energy or water statistic."""
         if stat_type == "energy":
@@ -691,8 +684,94 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             source=DOMAIN,
             statistic_id=statistic_id,
             unit_class="volume",
-            unit_of_measurement=UnitOfVolume.CENTUM_CUBIC_FEET,
+            unit_of_measurement=self.water_unit,
         )
+
+    def _to_statistics_unit(self, stat_type: str, value: float) -> float:
+        """Convert a reading (kWh, or CCF for water) to the statistics unit."""
+        if stat_type != "water" or self.water_unit == UnitOfVolume.CENTUM_CUBIC_FEET:
+            return value
+        return VolumeConverter.convert(
+            value, UnitOfVolume.CENTUM_CUBIC_FEET, self.water_unit
+        )
+
+    async def _read_statistics(self, statistic_id: str) -> list[Any]:
+        """Return every recorded statistic row (oldest first) with state and sum."""
+        stats = await self.hass.async_add_executor_job(
+            statistics_during_period,
+            self.hass,
+            datetime(1970, 1, 1, tzinfo=UTC),
+            None,
+            {statistic_id},
+            "hour",
+            None,
+            {"state", "sum"},
+        )
+        return sorted(stats.get(statistic_id, []), key=lambda s: s["start"])
+
+    async def _ensure_statistics_unit(self, service: Service, stat_type: str) -> None:
+        """Convert stored water statistics when the configured unit changes.
+
+        Importing statistics in a different unit only rewrites the statistic's
+        stored unit; the rows already recorded keep their numbers and would be
+        read in the new unit. Home Assistant's own unit change does not work
+        for external statistics, so the recorded rows are re-imported here in
+        the new unit, together with the new metadata, in a single import. The
+        running sums are scaled the same way, so they stay continuous.
+        """
+        if stat_type != "water":
+            return
+        statistic_id = self._statistic_id(service, stat_type)
+        if statistic_id in self._unit_checked:
+            return
+
+        try:
+            stored = await self.hass.async_add_executor_job(
+                partial(get_metadata, self.hass, statistic_ids={statistic_id})
+            )
+        except Exception:
+            if self.water_unit == DEFAULT_WATER_UNIT:
+                # Statistics only ever differ from the default unit if the
+                # option was changed, so carry on as before.
+                _LOGGER.warning(
+                    "Could not read the stored unit of %s", statistic_id, exc_info=True
+                )
+                return
+            raise
+        stored_unit = (
+            stored[statistic_id][1]["unit_of_measurement"]
+            if statistic_id in stored
+            else None
+        )
+        if stored_unit is not None and stored_unit != self.water_unit:
+            rows = await self._read_statistics(statistic_id)
+            _LOGGER.info(
+                "Converting %d %s statistics from %s to %s",
+                len(rows),
+                statistic_id,
+                stored_unit,
+                self.water_unit,
+            )
+            converted = [
+                StatisticData(
+                    start=datetime.fromtimestamp(row["start"], tz=UTC),
+                    state=VolumeConverter.convert(
+                        float(row.get("state") or 0.0), stored_unit, self.water_unit
+                    ),
+                    sum=VolumeConverter.convert(
+                        float(row.get("sum") or 0.0), stored_unit, self.water_unit
+                    ),
+                )
+                for row in rows
+            ]
+            async_add_external_statistics(
+                self.hass,
+                self._build_metadata(service, stat_type, statistic_id),
+                converted,
+            )
+            # Later reads of the last statistics must see the converted rows.
+            await get_instance(self.hass).async_block_till_done()
+        self._unit_checked.add(statistic_id)
 
     async def _import_daily_statistics(
         self,
@@ -728,11 +807,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # reading.date is already UTC-aware (local midnight) from models.py
             if last_stat_time and reading.date.timestamp() <= last_stat_time:
                 continue
-            cumulative_sum += reading.consumption
+            consumption = self._to_statistics_unit(stat_type, reading.consumption)
+            cumulative_sum += consumption
             statistics.append(
                 StatisticData(
                     start=reading.date,
-                    state=reading.consumption,
+                    state=consumption,
                     sum=cumulative_sum,
                 )
             )
@@ -809,6 +889,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         for hour_start in sorted(hourly_buckets):
             hour_kwh, last_reading = hourly_buckets[hour_start]
+            hour_kwh = self._to_statistics_unit(stat_type, hour_kwh)
             cumulative_sum += hour_kwh
             statistics.append(
                 StatisticData(

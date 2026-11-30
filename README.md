@@ -55,8 +55,15 @@ After setup, open **Settings** → **Devices & Services**, select the integratio
 | ----------------------- | ------- | ---------------------------------------------------------------------------------- |
 | Update Interval (hours) | 1       | How often the integration checks MyTPU for new data.                               |
 | Record Hourly           | Off     | Record hourly statistics from 15-minute readings instead of one statistic per day. |
+| Water Statistics Unit   | CCF     | The unit water statistics are recorded in (CCF, ft³, gal, L or m³). Shown only if a water meter is set up. |
 
 Changing an option reloads the integration automatically.
+
+### Water Statistics Unit
+
+MyTPU reports water in CCF (hundred cubic feet), and the Energy dashboard shows water in the unit of the statistic. Choose another unit here to see gallons, for example. The default stays CCF, so nothing changes when you update.
+
+When you change the unit, the water statistics already recorded are converted in one step, and the running totals carry on from the converted values, so nothing needs deleting. Changing it back converts again. The water sensor keeps reporting in CCF, and Home Assistant converts its display to your unit system.
 
 ### Record Hourly
 

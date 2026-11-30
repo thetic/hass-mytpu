@@ -31,9 +31,12 @@ from .const import (
     CONF_TOKEN_DATA,
     CONF_UPDATE_INTERVAL_HOURS,
     CONF_WATER_SERVICE,
+    CONF_WATER_UNIT,
     DEFAULT_RECORD_HOURLY,
     DEFAULT_UPDATE_INTERVAL_HOURS,
+    DEFAULT_WATER_UNIT,
     DOMAIN,
+    WATER_UNIT_OPTIONS,
 )
 from .models import Service, ServiceType
 
@@ -306,6 +309,17 @@ class TPUOptionsFlow(OptionsFlowWithReload):
                 ): bool,
             }
         )
+        if self.config_entry.data.get(CONF_WATER_SERVICE):
+            options_schema = options_schema.extend(
+                {
+                    vol.Optional(
+                        CONF_WATER_UNIT,
+                        default=self.config_entry.options.get(
+                            CONF_WATER_UNIT, DEFAULT_WATER_UNIT
+                        ),
+                    ): vol.In(WATER_UNIT_OPTIONS),
+                }
+            )
 
         return self.async_show_form(step_id="init", data_schema=options_schema)
 
