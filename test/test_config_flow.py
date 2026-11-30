@@ -11,7 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
-from custom_components.mytpu.auth import AuthError
+from custom_components.mytpu.auth import AuthError, RequestBlockedError
 from custom_components.mytpu.config_flow import (
     CannotConnect,
     InvalidAuth,
@@ -92,6 +92,28 @@ async def test_validate_and_fetch_services_auth_error(
         mock_client_class.return_value = mock_client
 
         with pytest.raises(InvalidAuth):
+            await validate_and_fetch_services(hass, mock_credentials)
+
+
+async def test_validate_and_fetch_services_blocked_is_not_invalid_auth(
+    hass: HomeAssistant, mock_credentials
+):
+    """A CDN block is a connection problem, not a wrong password."""
+    with (
+        patch("custom_components.mytpu.config_flow.MyTPUAuth") as mock_auth_class,
+        patch("custom_components.mytpu.config_flow.MyTPUClient") as mock_client_class,
+    ):
+        mock_auth = MagicMock()
+        mock_auth.async_login = AsyncMock(side_effect=RequestBlockedError("blocked"))
+        mock_auth.get_token_data = MagicMock(return_value=None)
+        mock_auth_class.return_value = mock_auth
+
+        mock_client = AsyncMock()
+        mock_client.__aenter__.return_value = mock_client
+        mock_client._session = AsyncMock()
+        mock_client_class.return_value = mock_client
+
+        with pytest.raises(CannotConnect):
             await validate_and_fetch_services(hass, mock_credentials)
 
 
@@ -727,6 +749,48 @@ class TestTPUConfigFlow:
 
             assert result["type"] == FlowResultType.FORM
             assert result["errors"] == {"base": "cannot_connect"}
+
+    async def test_reauth_confirm_blocked(self, hass: HomeAssistant, mock_credentials):
+        """A CDN block while re-authenticating is a connection problem, not a bad password."""
+        entry_id = "test_reauth_entry_blocked"
+        mock_config_entry = MockConfigEntry(
+            domain=DOMAIN,
+            unique_id="TPU - Existing User Blocked",
+            data={CONF_USERNAME: mock_credentials[CONF_USERNAME]},
+            entry_id=entry_id,
+        )
+        mock_config_entry.add_to_hass(hass)
+
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN,
+            context={"source": config_entries.SOURCE_REAUTH, "entry_id": entry_id},
+            data=mock_config_entry.data,
+        )
+
+        with (
+            patch(
+                "custom_components.mytpu.config_flow.MyTPUClient"
+            ) as mock_client_class,
+            patch("custom_components.mytpu.config_flow.MyTPUAuth") as mock_auth_class,
+        ):
+            mock_auth = AsyncMock()
+            mock_auth.async_login = AsyncMock(
+                side_effect=RequestBlockedError("blocked")
+            )
+            mock_auth_class.return_value = mock_auth
+
+            mock_client = AsyncMock()
+            mock_client.__aenter__.return_value = mock_client
+            mock_client._session = AsyncMock()
+            mock_client_class.return_value = mock_client
+
+            result = await hass.config_entries.flow.async_configure(
+                result["flow_id"],
+                {CONF_PASSWORD: mock_credentials[CONF_PASSWORD]},
+            )
+
+        assert result["type"] == FlowResultType.FORM
+        assert result["errors"] == {"base": "cannot_connect"}
 
     async def test_reauth_confirm_unexpected_error(
         self, hass: HomeAssistant, mock_credentials

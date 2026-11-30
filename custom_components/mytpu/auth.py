@@ -1,5 +1,6 @@
 """OAuth2 authentication for MyTPU API."""
 
+import contextlib
 import logging
 import re
 import time
@@ -63,6 +64,43 @@ class ServerError(Exception):
     pass
 
 
+class RequestBlockedError(Exception):
+    """MyTPU's CDN blocked or rate limited a request.
+
+    This is not a problem with the credentials or the token. The caller should
+    stop sending requests for a good while: retrying quickly only extends the
+    block.
+    """
+
+    def __init__(self, message: str, retry_after: float | None = None) -> None:
+        """Initialize with an optional server-suggested wait in seconds."""
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def raise_if_blocked(resp: aiohttp.ClientResponse, text: str) -> None:
+    """Raise RequestBlockedError if a non-200 response is a CDN block.
+
+    A 429 is a rate limit. A 403 from CloudFront ("Request blocked") is told
+    apart from a 403 the API itself returns by its error page.
+    """
+    lowered = text.lower()
+    if not (
+        resp.status == 429
+        or (
+            resp.status == 403
+            and ("cloudfront" in lowered or "request blocked" in lowered)
+        )
+    ):
+        return
+    retry_after: float | None = None
+    with contextlib.suppress(ValueError):
+        retry_after = float(resp.headers.get("Retry-After", ""))
+    raise RequestBlockedError(
+        f"Request blocked by MyTPU ({resp.status})", retry_after=retry_after
+    )
+
+
 class MyTPUAuth:
     """Handles OAuth2 authentication with MyTPU."""
 
@@ -114,6 +152,7 @@ class MyTPUAuth:
         async with session.post(url, data=data, headers=headers) as resp:
             if resp.status != 200:
                 text = await resp.text()
+                raise_if_blocked(resp, text)
                 _LOGGER.error("Login failed with status %s: %s", resp.status, text)
                 raise AuthError(f"Authentication failed: {resp.status} - {text}")
 
@@ -184,6 +223,7 @@ class MyTPUAuth:
         # Step 1: Fetch the login page to find the main.js filename
         async with session.get(f"{BASE_URL}/eportal/") as resp:
             if resp.status != 200:
+                raise_if_blocked(resp, await resp.text())
                 raise AuthError(f"Failed to fetch login page: {resp.status}")
             html = await resp.text()
 
@@ -200,6 +240,7 @@ class MyTPUAuth:
         # Step 2: Fetch the JS bundle and extract the Basic auth token
         async with session.get(f"{BASE_URL}/eportal/{main_js}") as resp:
             if resp.status != 200:
+                raise_if_blocked(resp, await resp.text())
                 raise AuthError(f"Failed to fetch {main_js}: {resp.status}")
             js_content = await resp.text()
 
@@ -249,6 +290,7 @@ class MyTPUAuth:
         async with session.post(url, data=data, headers=headers) as resp:
             if resp.status != 200:
                 text = await resp.text()
+                raise_if_blocked(resp, text)
                 _LOGGER.debug(
                     "Token refresh failed with status %s: %s", resp.status, text
                 )
