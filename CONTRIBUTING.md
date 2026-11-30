@@ -59,6 +59,13 @@ uv sync --dev
 uv run pytest
 ```
 
+The tests run against the oldest supported Home Assistant, the `homeassistant`
+version in `hacs.json`. Each release of
+`pytest-homeassistant-custom-component` pins one Home Assistant release, so the
+version of that package in `pyproject.toml` sets which one you get. When you
+raise the minimum in `hacs.json`, update that pin and run `uv lock`; CI fails if
+the two disagree.
+
 ### Code Quality Checks
 
 Every commit must pass the following checks:

@@ -1,7 +1,7 @@
 [project]
 name = "hass-mytpu"
 version = "0.0.0"
-requires-python = ">=3.13"
+requires-python = ">=3.13.2"
 description = "A Home Assistant custom component for Tacoma Public Utilities."
 authors = [{ name = "Chad Condon", email = "chad@chadcondon.com" }]
 readme = "README.md"
@@ -21,12 +21,20 @@ dev = [
     "pytest-asyncio>=0.23.0",
     "pytest-aiohttp>=1.0.5",
     "pytest-cov>=4.1.0",
-    "pytest-homeassistant-custom-component>=0.13.0",
+    # Tests run against the oldest supported Home Assistant, the "homeassistant"
+    # version in hacs.json. Each release of this package pins one Home Assistant
+    # release: 0.13.298 pins 2025.12.0.
+    "pytest-homeassistant-custom-component==0.13.298",
     "aioresponses>=0.7.6",
     "freezegun>=1.4.0",
     "ruff",
     "ty",
 ]
+
+[tool.uv]
+# pycares 5 removed an attribute the aiodns pinned by Home Assistant uses, which
+# stops aiohttp importing.
+constraint-dependencies = ["pycares<5"]
 
 [tool.ruff.lint]
 select = [
