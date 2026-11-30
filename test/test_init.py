@@ -1,6 +1,7 @@
 """Tests for mytpu integration setup and coordinator."""
 
 import json
+import time
 from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -15,13 +16,15 @@ from homeassistant.util.unit_conversion import VolumeConverter
 from custom_components.mytpu import (
     BACKFILL_CATCH_UP_DELAY_SECONDS,
     BACKFILL_RETRY_DELAY_SECONDS,
+    BLOCKED_BACKOFF_MAX_SECONDS,
+    BLOCKED_BACKOFF_SECONDS,
     MAX_BACKFILL_DAYS_PER_REFRESH,
     TPUDataUpdateCoordinator,
     _service_from_config,
     async_setup_entry,
     async_unload_entry,
 )
-from custom_components.mytpu.auth import AuthError, ServerError
+from custom_components.mytpu.auth import AuthError, RequestBlockedError, ServerError
 from custom_components.mytpu.client import MyTPUError
 from custom_components.mytpu.const import (
     CONF_RECORD_HOURLY,
@@ -1121,6 +1124,182 @@ class TestTPUDataUpdateCoordinator:
             await coordinator._fetch_statistics(mock_water_service, "water")
 
         assert order == ["ensure", "daily"]
+
+    # -----------------------------------------------------------------------
+    # CDN blocks (CloudFront 403 / 429)
+    # -----------------------------------------------------------------------
+
+    async def test_blocked_request_backs_off_instead_of_reauthenticating(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """A block fails the refresh with a long retry, never a reauth prompt."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=RequestBlockedError("blocked")),
+            ),
+            pytest.raises(UpdateFailed) as err,
+        ):
+            await coordinator._async_update_data()
+
+        assert err.value.retry_after == BLOCKED_BACKOFF_SECONDS
+        assert coordinator._blocked["until"] > time.monotonic()
+
+    async def test_repeated_blocks_back_off_longer_up_to_a_limit(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        delays = []
+        for _ in range(6):
+            coordinator._blocked["until"] = 0.0  # the previous wait has passed
+            delays.append(coordinator._note_blocked(RequestBlockedError("blocked")))
+
+        assert delays[:3] == [300, 600, 1200]
+        assert delays[-1] == BLOCKED_BACKOFF_MAX_SECONDS
+
+    async def test_block_honors_a_longer_retry_after(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        err = RequestBlockedError("rate limited", retry_after=1800)
+        assert coordinator._note_blocked(err) == 1800
+
+    async def test_no_requests_are_sent_while_blocked(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._blocked["until"] = time.monotonic() + 600
+        fetch = AsyncMock()
+
+        with (
+            patch.object(coordinator, "_do_fetch", fetch),
+            pytest.raises(UpdateFailed) as err,
+        ):
+            await coordinator._async_update_data()
+
+        fetch.assert_not_awaited()
+        assert err.value.retry_after is not None
+        assert 0 < err.value.retry_after <= 600
+
+    async def test_requests_resume_after_the_block_and_reset_the_backoff(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._blocked.update(until=time.monotonic() - 1, count=3)
+
+        with patch.object(coordinator, "_do_fetch", AsyncMock(return_value={})):
+            await coordinator._async_update_data()
+
+        assert coordinator._blocked["count"] == 0
+
+    async def test_block_during_relogin_backs_off(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """A block hit while re-logging in is handled like any other."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        with (
+            patch.object(
+                coordinator, "_do_fetch", AsyncMock(side_effect=ServerError("500"))
+            ),
+            patch.object(
+                coordinator,
+                "_relogin_or_raise",
+                AsyncMock(side_effect=RequestBlockedError("blocked")),
+            ),
+            pytest.raises(UpdateFailed) as err,
+        ):
+            await coordinator._async_update_data()
+
+        assert err.value.retry_after == BLOCKED_BACKOFF_SECONDS
+
+    async def test_block_state_survives_a_new_coordinator(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """A retried setup builds a new coordinator but must not skip the wait."""
+        entry = make_config_entry()
+        first = TPUDataUpdateCoordinator(hass, AsyncMock(), entry)
+        first._note_blocked(RequestBlockedError("blocked"))
+
+        second = TPUDataUpdateCoordinator(hass, AsyncMock(), entry)
+        fetch = AsyncMock()
+        with (
+            patch.object(second, "_do_fetch", fetch),
+            pytest.raises(UpdateFailed),
+        ):
+            await second._async_update_data()
+
+        fetch.assert_not_awaited()
+
+    async def test_block_waits_out_the_backoff_before_catching_up(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """With a backlog, the follow-up refresh waits for the whole backoff."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=RequestBlockedError("blocked")),
+            ),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later,
+            pytest.raises(UpdateFailed),
+        ):
+            await coordinator._async_update_data()
+
+        assert mock_later.call_args.args[1] == BLOCKED_BACKOFF_SECONDS
+
+    async def test_do_fetch_does_not_wrap_a_block(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """_do_fetch passes the block up rather than calling it a generic failure."""
+        client = AsyncMock()
+        client.get_account_info = AsyncMock(side_effect=RequestBlockedError("blocked"))
+        coordinator = TPUDataUpdateCoordinator(hass, client, make_config_entry())
+
+        with pytest.raises(RequestBlockedError):
+            await coordinator._do_fetch()
+
+    async def test_fetch_interval_block_imports_prior_days_then_raises(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A block mid-chunk keeps the days already fetched, then stops."""
+        mock_client = AsyncMock()
+        coordinator = TPUDataUpdateCoordinator(hass, mock_client, make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        last_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+
+        async def get_daily_usage(_service, day_dt):
+            if day_dt.day == 3:
+                raise RequestBlockedError("blocked")
+            return [_interval_reading(datetime(2026, 1, day_dt.day, 8, 15, tzinfo=UTC))]
+
+        mock_client.get_daily_usage = AsyncMock(side_effect=get_daily_usage)
+        fake_now = datetime(2026, 1, 5, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: [{"sum": 50.0, "start": last_ts}]},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+            pytest.raises(RequestBlockedError),
+        ):
+            mock_dt.now.return_value = fake_now
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+            await coordinator._fetch_interval_statistics(mock_power_service, "energy")
+
+        mock_add.assert_called_once()
+        assert mock_client.get_daily_usage.call_count == 3
 
     # -----------------------------------------------------------------------
     # _do_fetch data surfacing

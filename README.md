@@ -92,6 +92,10 @@ Both modes write to the same statistics, so changing the option on an existing i
 
 For a clean history, delete the meter's statistics in **Developer Tools** → **Statistics** before switching, and let the integration backfill. The first-run backfill is limited to 90 days in daily mode and 7 days in hourly mode.
 
+## Troubleshooting
+
+**"Request blocked" or 403 errors in the log.** MyTPU sits behind a CDN that blocks clients sending too many requests, for example during a long backfill. The integration treats this as a temporary block, not a login problem: it stops making requests for 5 minutes, doubling up to an hour if the block continues, and then carries on where it left off. It does not ask you to sign in again.
+
 ## Sensors
 
 This integration creates the following sensors:
