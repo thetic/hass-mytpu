@@ -11,6 +11,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed
 from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
+from homeassistant.util.unit_conversion import VolumeConverter
 
 from custom_components.mytpu import (
     BACKFILL_CATCH_UP_DELAY_SECONDS,
@@ -25,7 +26,12 @@ from custom_components.mytpu import (
 )
 from custom_components.mytpu.auth import AuthError, RequestBlockedError, ServerError
 from custom_components.mytpu.client import MyTPUError
-from custom_components.mytpu.const import CONF_RECORD_HOURLY, CONF_TOKEN_DATA, DOMAIN
+from custom_components.mytpu.const import (
+    CONF_RECORD_HOURLY,
+    CONF_TOKEN_DATA,
+    CONF_WATER_UNIT,
+    DOMAIN,
+)
 from custom_components.mytpu.models import Service, ServiceType, UsageReading
 
 
@@ -837,6 +843,356 @@ class TestTPUDataUpdateCoordinator:
             await coordinator._async_update_data()
 
         mock_later.assert_not_called()
+
+    # -----------------------------------------------------------------------
+    # Water statistics unit option
+    # -----------------------------------------------------------------------
+
+    def _water_coordinator(self, hass: HomeAssistant, unit: str | None = None):
+        from pytest_homeassistant_custom_component.common import MockConfigEntry
+
+        entry = MockConfigEntry(
+            domain=DOMAIN,
+            data={CONF_USERNAME: "user"},
+            options={CONF_WATER_UNIT: unit} if unit else {},
+            unique_id=f"water_unit_{unit}",
+        )
+        return TPUDataUpdateCoordinator(hass, AsyncMock(), entry)
+
+    @staticmethod
+    def _water_reading(consumption: float, minutes: int = 0) -> UsageReading:
+        return UsageReading(
+            date=datetime(2026, 1, 1, 8, minutes, tzinfo=UTC),
+            consumption=consumption,
+            unit="CCF",
+            interval_type="15",
+        )
+
+    def test_water_unit_defaults_to_ccf(self, hass: HomeAssistant):
+        """Without the option nothing changes: water is recorded in CCF."""
+        coordinator = self._water_coordinator(hass)
+        assert coordinator.water_unit == "CCF"
+        assert coordinator._to_statistics_unit("water", 0.5) == 0.5
+
+    def test_water_unit_read_from_options(self, hass: HomeAssistant):
+        coordinator = self._water_coordinator(hass, "gal")
+        assert coordinator.water_unit == "gal"
+
+    async def test_default_water_statistics_are_unchanged(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """Existing installs keep recording the same values and metadata."""
+        coordinator = self._water_coordinator(hass)
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as add:
+            await coordinator._import_daily_statistics(
+                mock_water_service,
+                [self._water_reading(0.5)],
+                "water",
+                cumulative_sum=10.0,
+            )
+
+        metadata, statistics = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "CCF"
+        assert metadata["unit_class"] == "volume"
+        assert statistics[0]["state"] == 0.5
+        assert statistics[0]["sum"] == 10.5
+
+    async def test_daily_water_statistics_in_gallons(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        coordinator = self._water_coordinator(hass, "gal")
+        expected = VolumeConverter.convert(0.5, "CCF", "gal")
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as add:
+            await coordinator._import_daily_statistics(
+                mock_water_service,
+                [self._water_reading(0.5)],
+                "water",
+                cumulative_sum=100.0,
+            )
+
+        metadata, statistics = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "gal"
+        assert metadata["unit_class"] == "volume"
+        assert statistics[0]["state"] == pytest.approx(expected)
+        assert statistics[0]["sum"] == pytest.approx(100.0 + expected)
+        assert expected == pytest.approx(374.026, abs=0.001)
+
+    async def test_hourly_water_statistics_in_gallons(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """Interval readings are summed per hour, then converted."""
+        coordinator = self._water_coordinator(hass, "gal")
+        readings = [self._water_reading(0.1, 15), self._water_reading(0.1, 30)]
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as add:
+            await coordinator._import_statistics(
+                mock_water_service,
+                readings,
+                "water",
+                cumulative_sum=5.0,
+                write_baseline=False,
+            )
+
+        metadata, statistics = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "gal"
+        assert statistics[0]["state"] == pytest.approx(0.2 * 748.052, rel=1e-4)
+        assert statistics[0]["sum"] == pytest.approx(5.0 + 0.2 * 748.052, rel=1e-4)
+
+    async def test_energy_statistics_ignore_water_unit(
+        self, hass: HomeAssistant, mock_power_service
+    ):
+        coordinator = self._water_coordinator(hass, "gal")
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as add:
+            await coordinator._import_daily_statistics(
+                mock_power_service,
+                [self._water_reading(2.0)],
+                "energy",
+                cumulative_sum=10.0,
+            )
+
+        metadata, statistics = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "kWh"
+        assert statistics[0]["state"] == 2.0
+
+    async def _ensure_unit(
+        self, coordinator, service, stored_unit, rows=None, stat_type="water"
+    ):
+        """Run _ensure_statistics_unit against a statistic stored in stored_unit."""
+        statistic_id = coordinator._statistic_id(service, stat_type)
+        metadata = (
+            {statistic_id: (1, {"unit_of_measurement": stored_unit})}
+            if stored_unit
+            else {}
+        )
+        instance = MagicMock()
+        instance.async_block_till_done = AsyncMock()
+
+        with (
+            patch(
+                "custom_components.mytpu.get_metadata", return_value=metadata
+            ) as get_meta,
+            patch.object(
+                coordinator, "_read_statistics", new=AsyncMock(return_value=rows or [])
+            ),
+            patch("custom_components.mytpu.async_add_external_statistics") as add,
+            patch("custom_components.mytpu.get_instance", return_value=instance),
+        ):
+            await coordinator._ensure_statistics_unit(service, stat_type)
+        return get_meta, add, instance
+
+    async def test_unit_change_converts_existing_statistics_in_one_import(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """History stored in CCF is re-imported in gallons with the new unit."""
+        coordinator = self._water_coordinator(hass, "gal")
+        rows = [
+            {
+                "start": datetime(2026, 1, 1, 8, tzinfo=UTC).timestamp(),
+                "state": 0.0,
+                "sum": 0.0,
+            },
+            {
+                "start": datetime(2026, 1, 2, 8, tzinfo=UTC).timestamp(),
+                "state": 0.01,
+                "sum": 0.5,
+            },
+            {
+                "start": datetime(2026, 1, 3, 8, tzinfo=UTC).timestamp(),
+                "state": 0.02,
+                "sum": 0.52,
+            },
+        ]
+
+        get_meta, add, instance = await self._ensure_unit(
+            coordinator, mock_water_service, "CCF", rows
+        )
+
+        # One import carries the new unit and every row, so the recorder applies
+        # them together and the history is never part CCF, part gallons.
+        add.assert_called_once()
+        metadata, statistics = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "gal"
+        assert [s["start"] for s in statistics] == [
+            datetime(2026, 1, d, 8, tzinfo=UTC) for d in (1, 2, 3)
+        ]
+        assert [s["sum"] for s in statistics] == pytest.approx(
+            [0.0, 0.5 * 748.052, 0.52 * 748.052], rel=1e-4
+        )
+        assert [s["state"] for s in statistics] == pytest.approx(
+            [0.0, 0.01 * 748.052, 0.02 * 748.052], rel=1e-4
+        )
+        # Reads after this must see the converted rows.
+        instance.async_block_till_done.assert_awaited_once()
+
+        # Checked once per statistic, not on every refresh.
+        await coordinator._ensure_statistics_unit(mock_water_service, "water")
+        get_meta.assert_called_once()
+
+    async def test_unit_change_back_restores_values(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        coordinator = self._water_coordinator(hass)  # CCF
+        rows = [
+            {
+                "start": datetime(2026, 1, 1, 8, tzinfo=UTC).timestamp(),
+                "state": 748.052,
+                "sum": 1496.104,
+            },
+        ]
+
+        _, add, _ = await self._ensure_unit(
+            coordinator, mock_water_service, "gal", rows
+        )
+
+        statistics = add.call_args.args[2]
+        assert add.call_args.args[1]["unit_of_measurement"] == "CCF"
+        assert statistics[0]["state"] == pytest.approx(1.0, rel=1e-4)
+        assert statistics[0]["sum"] == pytest.approx(2.0, rel=1e-4)
+
+    @pytest.mark.parametrize("stored", ["CCF", None])
+    async def test_no_conversion_when_unit_matches_or_nothing_recorded(
+        self, hass: HomeAssistant, mock_water_service, stored
+    ):
+        """The default case (and a new install) never rewrites anything."""
+        coordinator = self._water_coordinator(hass)
+
+        get_meta, add, instance = await self._ensure_unit(
+            coordinator, mock_water_service, stored
+        )
+
+        get_meta.assert_called_once()
+        add.assert_not_called()
+        instance.async_block_till_done.assert_not_awaited()
+
+    async def test_utc_migration_keeps_the_configured_water_unit(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """Re-timestamping old daily statistics must not reset the unit to CCF."""
+        coordinator = self._water_coordinator(hass, "gal")
+        statistic_id = coordinator._statistic_id(mock_water_service, "water")
+        legacy = [
+            {
+                "start": datetime(2026, 1, d, tzinfo=UTC).timestamp(),
+                "state": 1.0 * d,
+                "sum": 10.0 * d,
+            }
+            for d in (1, 2)
+        ]
+        instance = MagicMock()
+
+        with (
+            patch(
+                "custom_components.mytpu.statistics_during_period",
+                return_value={statistic_id: legacy},
+            ),
+            patch("custom_components.mytpu.get_instance", return_value=instance),
+            patch("custom_components.mytpu.async_add_external_statistics") as add,
+        ):
+            last_sum, last_time = await coordinator._migrate_statistics(
+                statistic_id, mock_water_service, "water"
+            )
+
+        instance.async_clear_statistics.assert_called_once_with([statistic_id])
+        metadata, rows = add.call_args.args[1], add.call_args.args[2]
+        assert metadata["unit_of_measurement"] == "gal"
+        assert metadata["unit_class"] == "volume"
+        # Local midnight (08:00 UTC in January), values untouched.
+        assert [r["start"] for r in rows] == [
+            datetime(2026, 1, 1, 8, tzinfo=UTC),
+            datetime(2026, 1, 2, 8, tzinfo=UTC),
+        ]
+        assert [r["sum"] for r in rows] == [10.0, 20.0]
+        assert last_sum == 20.0
+        assert last_time == datetime(2026, 1, 2, 8, tzinfo=UTC).timestamp()
+
+    async def test_utc_migration_with_nothing_recorded(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        coordinator = self._water_coordinator(hass)
+        statistic_id = coordinator._statistic_id(mock_water_service, "water")
+
+        with patch(
+            "custom_components.mytpu.statistics_during_period",
+            return_value={},
+        ):
+            result = await coordinator._migrate_statistics(
+                statistic_id, mock_water_service, "water"
+            )
+
+        assert result == (0.0, None)
+
+    async def test_daily_import_with_no_readings_writes_nothing(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        coordinator = self._water_coordinator(hass)
+
+        with patch("custom_components.mytpu.async_add_external_statistics") as add:
+            await coordinator._import_daily_statistics(
+                mock_water_service, [], "water", cumulative_sum=5.0
+            )
+
+        add.assert_not_called()
+
+    async def test_energy_never_checks_unit(
+        self, hass: HomeAssistant, mock_power_service
+    ):
+        coordinator = self._water_coordinator(hass, "gal")
+
+        get_meta, add, _ = await self._ensure_unit(
+            coordinator, mock_power_service, "kWh", stat_type="energy"
+        )
+
+        get_meta.assert_not_called()
+        add.assert_not_called()
+
+    async def test_unit_check_failure_is_harmless_with_default_unit(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """If the stored unit can't be read, an unchanged install carries on."""
+        coordinator = self._water_coordinator(hass)
+
+        with patch(
+            "custom_components.mytpu.get_metadata", side_effect=RuntimeError("no db")
+        ):
+            await coordinator._ensure_statistics_unit(mock_water_service, "water")
+
+    async def test_unit_check_failure_stops_import_with_changed_unit(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        """With another unit chosen, importing blind could mix units, so it stops."""
+        coordinator = self._water_coordinator(hass, "gal")
+
+        with (
+            patch(
+                "custom_components.mytpu.get_metadata",
+                side_effect=RuntimeError("no db"),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            await coordinator._ensure_statistics_unit(mock_water_service, "water")
+
+    async def test_fetch_statistics_checks_unit_first(
+        self, hass: HomeAssistant, mock_water_service
+    ):
+        coordinator = self._water_coordinator(hass)
+        order: list[str] = []
+
+        async def ensure(*_):
+            order.append("ensure")
+
+        async def daily(*_):
+            order.append("daily")
+
+        with (
+            patch.object(coordinator, "_ensure_statistics_unit", new=ensure),
+            patch.object(coordinator, "_fetch_daily_statistics", new=daily),
+        ):
+            await coordinator._fetch_statistics(mock_water_service, "water")
+
+        assert order == ["ensure", "daily"]
 
     # -----------------------------------------------------------------------
     # CDN blocks (CloudFront 403 / 429)

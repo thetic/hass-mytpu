@@ -52,10 +52,12 @@
         "title": "Configure Options",
         "data": {
           "update_interval_hours": "Update Interval (hours)",
-          "record_hourly": "Record Hourly"
+          "record_hourly": "Record Hourly",
+          "water_unit": "Water Statistics Unit"
         },
         "data_description": {
-          "record_hourly": "When enabled, 15-minute readings are fetched and recorded as hourly statistics. When disabled, only daily totals are recorded."
+          "record_hourly": "When enabled, 15-minute readings are fetched and recorded as hourly statistics. When disabled, only daily totals are recorded.",
+          "water_unit": "The unit water usage is recorded in for the Energy dashboard and statistics. MyTPU reports CCF (hundred cubic feet). Changing this converts the water statistics already recorded."
         }
       }
     }
