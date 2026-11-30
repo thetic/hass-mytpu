@@ -11,30 +11,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
+      - name: Check Home Assistant is the minimum version in hacs.json
+        run: |
+          expected=$(jq -r .homeassistant hacs.json)
+          actual=$(uv run python -c "import homeassistant.const as c; print(c.__version__)")
+          echo "Home Assistant $actual (hacs.json minimum: $expected)"
+          test "$actual" = "$expected"
       - run: uv run pytest --cov=custom_components/mytpu --cov-report=xml
       - uses: codecov/codecov-action@v5
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           files: coverage.xml
           fail_ci_if_error: true
-
-  pytest-minimum:
-    name: Pytest (minimum Home Assistant)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Install the oldest supported Home Assistant
-        # pytest-homeassistant-custom-component pins one Home Assistant release
-        # per version: 0.13.298 pins 2025.12.0, the "homeassistant" minimum in
-        # hacs.json. pycares 5 breaks the aiodns that release pins.
-        run: |
-          uv sync
-          uv pip install "pytest-homeassistant-custom-component==0.13.298" "pycares<5"
-      - name: Check it is the minimum version in hacs.json
-        run: |
-          expected=$(jq -r .homeassistant hacs.json)
-          actual=$(uv run --no-sync python -c "import homeassistant.const as c; print(c.__version__)")
-          echo "Home Assistant $actual (hacs.json minimum: $expected)"
-          test "$actual" = "$expected"
-      - run: uv run --no-sync pytest

@@ -59,19 +59,12 @@ uv sync --dev
 uv run pytest
 ```
 
-CI also runs the tests against the oldest supported Home Assistant, the
-`homeassistant` version in `hacs.json`. To do the same locally:
-
-```bash
-uv sync
-uv pip install "pytest-homeassistant-custom-component==0.13.298" "pycares<5"
-uv run --no-sync pytest
-```
-
-When the minimum version in `hacs.json` changes, update the pinned
-`pytest-homeassistant-custom-component` version in
-`.github/workflows/test.yml` and here (each release of that package pins one
-Home Assistant release; CI fails if they disagree).
+The tests run against the oldest supported Home Assistant, the `homeassistant`
+version in `hacs.json`. Each release of
+`pytest-homeassistant-custom-component` pins one Home Assistant release, so the
+version of that package in `pyproject.toml` sets which one you get. When you
+raise the minimum in `hacs.json`, update that pin and run `uv lock`; CI fails if
+the two disagree.
 
 ### Code Quality Checks
 
