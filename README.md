@@ -14,7 +14,7 @@ A Home Assistant custom component for tracking energy and water usage from [Taco
 
 - Track daily electricity consumption (kWh)
 - Track daily water consumption (CCF)
-- Optional hourly statistics built from MyTPU's 15-minute readings (see [Record Hourly](#record-hourly))
+- Optional hourly statistics built from MyTPU's interval readings (see [Record Hourly](#record-hourly))
 - Compatible with Home Assistant's Energy Dashboard
 - Automatic hourly updates
 
@@ -51,10 +51,10 @@ A Home Assistant custom component for tracking energy and water usage from [Taco
 
 After setup, open **Settings** → **Devices & Services**, select the integration, and click **Configure**.
 
-| Option                  | Default | Description                                                                        |
-| ----------------------- | ------- | ---------------------------------------------------------------------------------- |
-| Update Interval (hours) | 1       | How often the integration checks MyTPU for new data.                               |
-| Record Hourly           | Off     | Record hourly statistics from 15-minute readings instead of one statistic per day. |
+| Option                  | Default | Description                                                                                                |
+| ----------------------- | ------- | ---------------------------------------------------------------------------------------------------------- |
+| Update Interval (hours) | 1       | How often the integration checks MyTPU for new data.                                                       |
+| Record Hourly           | Off     | Record hourly statistics from MyTPU's interval readings instead of one statistic per day.                  |
 | Water Statistics Unit   | CCF     | The unit water statistics are recorded in (CCF, ft³, gal, L or m³). Shown only if a water meter is set up. |
 
 Changing an option reloads the integration automatically.
@@ -72,11 +72,11 @@ When you change the unit, the water statistics already recorded are converted in
 
 **Off (default).** The integration records one statistic per day. On the first run it looks back up to 90 days, and after that it picks up each new day as MyTPU publishes it.
 
-**On.** The integration fetches MyTPU's 15-minute readings and records them as hourly statistics, so the Energy Dashboard can show usage by hour.
+**On.** The integration fetches MyTPU's interval readings (every 15 minutes for electricity, hourly for water) and records them as hourly statistics, so the Energy Dashboard can show usage by hour.
 
-- MyTPU labels each reading with the _end_ of its 15-minute interval (the first reading of a day is 00:15 and the last is the next day's 00:00). Readings are grouped by the interval they cover, so the 00:15, 00:30, 00:45, and 01:00 readings make up the 00:00–01:00 hour.
+- MyTPU labels each reading with the _end_ of its interval. For electricity the first reading of a day is 00:15 and the last is the next day's 00:00, and readings are grouped by the interval they cover, so the 00:15, 00:30, 00:45, and 01:00 readings make up the 00:00–01:00 hour. Water readings are already hourly, so the 01:00 reading is the 00:00–01:00 hour.
 - On the first run it backfills up to 7 days, fetching one day at a time. After that it fetches from the day of the most recent statistic through today.
-- A long gap (for example after the integration was disabled for weeks) is caught up in the background, 5 days per refresh, with an INFO line in the log for each step. Setup does not wait for it. Until it finishes, the sensor shows the last reading of the most recent step, so its `last_reading_date` can be in the past.
+- A long gap (for example after the integration was disabled for weeks) is caught up in the background, 5 days per refresh, with an INFO line in the log for each step. Setup only waits for the first step, about 30 seconds per meter, not for the rest. Until it finishes, the sensor shows the last reading of the most recent step, so its `last_reading_date` can be in the past.
 - The most recent hour is re-recorded on every update. An hour recorded part-way through is completed on the next update instead of staying low.
 - Home Assistant only accepts external statistics on the hour, which is why 15-minute readings are summed into hourly values rather than recorded individually.
 
@@ -87,7 +87,7 @@ When you change the unit, the water statistics already recorded are converted in
 
 Both modes write to the same statistics, and you can switch at any time without deleting anything. The running totals carry on without a gap or a double count.
 
-- **Daily → hourly:** the integration first catches up to today in hourly values. It then works back through the previous 90 days, newest first and a few days per update, replacing each daily statistic with that day's hourly values. A day is only replaced when its 15-minute readings add up to the stored daily total. A day that does not match (the day clocks go back, for example, when MyTPU returns a short day) stays a daily statistic. Days older than 90 days stay daily.
+- **Daily → hourly:** the integration first catches up to today in hourly values. It then works back through the previous 90 days, newest first and a few days per update, replacing each daily statistic with that day's hourly values. A day is only replaced when its 15-minute readings add up to the stored daily total. A day that does not match stays a daily statistic. This happens on the day clocks go back in November, for example, when MyTPU returns a short day. Days older than 90 days stay daily. This runs in the background after setup, a few days per update.
 - **Hourly → daily:** a day that was only part recorded hourly is finished as one daily statistic, using MyTPU's daily total once it is published (until then, no new daily statistics are added). Its other hourly values are set to zero at the same running total. Days recorded hourly stay hourly.
 
 ## Troubleshooting
@@ -103,17 +103,19 @@ This integration creates the following sensors:
 | Energy Consumption | Latest electricity reading | kWh  | energy       |
 | Water Consumption  | Latest water reading       | CCF  | water        |
 
-With Record Hourly off, a sensor shows the latest daily total. With it on, a sensor shows the latest 15-minute reading, which is not a daily or hourly total. The `last_reading_date` attribute shows when that reading was taken.
+With Record Hourly off, a sensor shows the latest daily total. With it on, a sensor shows the latest interval reading (15 minutes for electricity, one hour for water), which is not a daily total. The `last_reading_date` attribute shows when that reading was taken.
 
 Historical data and cumulative totals are tracked using Home Assistant's [statistics](https://www.home-assistant.io/integrations/statistics/) system for proper [Energy Dashboard](https://www.home-assistant.io/docs/energy/) integration.
 
 ## Energy Dashboard Setup
 
+The Energy dashboard uses the integration's statistics, not its sensors. They are named "TPU Energy" and "TPU Water" followed by your meter number.
+
 1. Go to **Settings** → **Dashboards** → **Energy**
 2. Under "Electricity grid", click "Add consumption"
-3. Select the "Energy Consumption" sensor
+3. Select the "TPU Energy" statistic for your meter
 4. Under "Water consumption", click "Add water source"
-5. Select the "Water Consumption" sensor
+5. Select the "TPU Water" statistic for your meter
 
 ## Acknowledgments
 
