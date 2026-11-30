@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from datetime import UTC, date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -35,7 +36,7 @@ from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
-from .auth import AuthError, MyTPUAuth, ServerError
+from .auth import AuthError, MyTPUAuth, RequestBlockedError, ServerError
 from .client import MyTPUClient, MyTPUError
 from .const import (
     CONF_POWER_SERVICE,
@@ -62,10 +63,14 @@ DEFAULT_INTERVAL_MINUTES = 15
 # before the next one is fetched.
 MAX_BACKFILL_DAYS_PER_REFRESH = 5
 # Pause between catch-up refreshes while a backlog remains.
-BACKFILL_CATCH_UP_DELAY_SECONDS = 5
+BACKFILL_CATCH_UP_DELAY_SECONDS = 30
 # Longer pause before retrying after a failed refresh, so a struggling server
 # is not hammered while the backlog is still being worked through.
 BACKFILL_RETRY_DELAY_SECONDS = 60
+# MyTPU's CDN blocks clients that send too many requests. After a block, stop
+# for this long, doubling on each further block up to the maximum.
+BLOCKED_BACKOFF_SECONDS = 300
+BLOCKED_BACKOFF_MAX_SECONDS = 3600
 
 
 def _interval_minutes(reading: Any) -> int:
@@ -159,6 +164,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             CONF_RECORD_HOURLY, DEFAULT_RECORD_HOURLY
         )
 
+        # Shared by every coordinator an entry gets (a failed setup is retried
+        # with a new one), so a retry does not walk straight into the block.
+        self._blocked: dict[str, float] = hass.data.setdefault(
+            f"{DOMAIN}_blocked", {}
+        ).setdefault(config_entry.entry_id, {"until": 0.0, "count": 0})
+
         # Interval-mode backlog state. ``_resume_from`` records the first day
         # still to fetch for a statistic once a chunk has been imported, so an
         # empty chunk is not fetched again forever; it is in-memory only and a
@@ -181,6 +192,12 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data, re-logging in automatically if token refresh fails."""
+        if (wait := self._blocked["until"] - time.monotonic()) > 0:
+            self._schedule_catch_up(wait)
+            raise UpdateFailed(
+                f"MyTPU is blocking requests; waiting {wait / 60:.0f} more minutes",
+                retry_after=wait,
+            )
         try:
             try:
                 data = await self._do_fetch()
@@ -193,13 +210,37 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     raise UpdateFailed(
                         f"MyTPU server error after re-login: {retry_err}"
                     ) from retry_err
+        except RequestBlockedError as err:
+            delay = self._note_blocked(err)
+            self._schedule_catch_up(delay)
+            raise UpdateFailed(
+                f"{err}; backing off for {delay / 60:.0f} minutes", retry_after=delay
+            ) from err
         except UpdateFailed:
             # A failed chunk (for example one slow day timing out) must not
             # leave the backlog waiting for the next regular poll.
             self._schedule_catch_up(BACKFILL_RETRY_DELAY_SECONDS)
             raise
+        self._blocked["count"] = 0
         self._schedule_catch_up()
         return data
+
+    def _note_blocked(self, err: RequestBlockedError) -> float:
+        """Record a block and return how many seconds to stay away."""
+        self._blocked["count"] += 1
+        delay = min(
+            BLOCKED_BACKOFF_SECONDS * 2 ** (self._blocked["count"] - 1),
+            BLOCKED_BACKOFF_MAX_SECONDS,
+        )
+        if err.retry_after:
+            delay = max(delay, min(err.retry_after, BLOCKED_BACKOFF_MAX_SECONDS))
+        self._blocked["until"] = time.monotonic() + delay
+        _LOGGER.warning(
+            "MyTPU blocked a request (%s); making no requests for %.0f minutes",
+            err,
+            delay / 60,
+        )
+        return delay
 
     def _schedule_catch_up(
         self, delay: float = BACKFILL_CATCH_UP_DELAY_SECONDS
@@ -260,8 +301,8 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
         except AuthError as err:
             raise ConfigEntryAuthFailed(f"Authentication failed: {err}") from err
-        except ServerError:
-            raise  # propagates to _async_update_data for re-login handling
+        except (ServerError, RequestBlockedError):
+            raise  # handled in _async_update_data
         except MyTPUError as err:
             raise UpdateFailed(f"API request failed: {err}") from err
         except TimeoutError as err:
@@ -445,7 +486,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # one would move that point past it and leave the failed day missing
         # for good.
         all_readings = []
-        fetch_error: MyTPUError | None = None
+        fetch_error: MyTPUError | RequestBlockedError | None = None
         current = start_date
         while current <= end_date:
             day_dt = datetime(
@@ -456,7 +497,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             try:
                 readings = await self.client.get_daily_usage(service, day_dt)
-            except MyTPUError as err:
+            except (MyTPUError, RequestBlockedError) as err:
                 _LOGGER.warning(
                     "Could not fetch interval data for %s on %s: %s",
                     statistic_id,

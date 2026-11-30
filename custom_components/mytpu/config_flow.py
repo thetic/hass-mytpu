@@ -23,7 +23,7 @@ if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigFlowResult
     from homeassistant.core import HomeAssistant
 
-from .auth import AuthError, MyTPUAuth
+from .auth import AuthError, MyTPUAuth, RequestBlockedError
 from .client import MyTPUClient
 from .const import (
     CONF_POWER_SERVICE,
@@ -89,6 +89,9 @@ async def validate_and_fetch_services(
     except AuthError as err:
         _LOGGER.debug("Authentication failed: %s", err)
         raise InvalidAuth from err
+    except RequestBlockedError as err:
+        _LOGGER.warning("MyTPU blocked the request: %s", err)
+        raise CannotConnect from err
     except Exception as err:
         _LOGGER.exception("Unexpected error during validation")
         raise CannotConnect from err
@@ -217,6 +220,8 @@ class TPUConfigFlow(ConfigFlow, domain=DOMAIN):
 
             except AuthError:  # direct login failures
                 errors["base"] = "invalid_auth"
+            except RequestBlockedError:
+                errors["base"] = "cannot_connect"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
             except InvalidAuth:

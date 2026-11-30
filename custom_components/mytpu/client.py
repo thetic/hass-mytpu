@@ -5,7 +5,7 @@ from datetime import datetime, timedelta
 
 import aiohttp
 
-from .auth import BASE_URL, MyTPUAuth
+from .auth import BASE_URL, MyTPUAuth, raise_if_blocked
 from .models import Service, UsageReading
 
 _LOGGER = logging.getLogger(__name__)
@@ -74,6 +74,7 @@ class MyTPUClient:
         ) as resp:
             if resp.status != 200:
                 text = await resp.text()
+                raise_if_blocked(resp, text)
                 raise MyTPUError(f"API request failed: {resp.status} - {text}")
 
             return await resp.json()
