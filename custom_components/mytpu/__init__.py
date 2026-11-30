@@ -29,7 +29,9 @@ from homeassistant.const import (
     UnitOfEnergy,
     UnitOfVolume,
 )
+from homeassistant.core import CALLBACK_TYPE
 from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as dt_util
 
@@ -53,6 +55,17 @@ PLATFORMS: list[Platform] = [Platform.SENSOR]
 
 
 DEFAULT_INTERVAL_MINUTES = 15
+
+# Each day of interval data is one HTTP request (several seconds each), so a
+# long backlog is imported in chunks of this many days per refresh. Setup then
+# only waits for the first chunk, and each chunk's statistics are written
+# before the next one is fetched.
+MAX_BACKFILL_DAYS_PER_REFRESH = 5
+# Pause between catch-up refreshes while a backlog remains.
+BACKFILL_CATCH_UP_DELAY_SECONDS = 5
+# Longer pause before retrying after a failed refresh, so a struggling server
+# is not hammered while the backlog is still being worked through.
+BACKFILL_RETRY_DELAY_SECONDS = 60
 
 
 def _interval_minutes(reading: Any) -> int:
@@ -146,6 +159,14 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             CONF_RECORD_HOURLY, DEFAULT_RECORD_HOURLY
         )
 
+        # Interval-mode backlog state. ``_resume_from`` records the first day
+        # still to fetch for a statistic once a chunk has been imported, so an
+        # empty chunk is not fetched again forever; it is in-memory only and a
+        # restart simply rescans from the newest recorded statistic.
+        self._resume_from: dict[str, date] = {}
+        self._backlog: set[str] = set()
+        self._cancel_catch_up: CALLBACK_TYPE | None = None
+
         # Parse service configs from JSON
         self.power_service: Service | None = None
         self.water_service: Service | None = None
@@ -161,16 +182,44 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _async_update_data(self) -> dict[str, Any]:
         """Fetch data, re-logging in automatically if token refresh fails."""
         try:
-            return await self._do_fetch()
-        except ServerError as err:
-            await self._relogin_or_raise(err)
-            # Re-login succeeded — retry once with the fresh token
             try:
-                return await self._do_fetch()
-            except ServerError as retry_err:
-                raise UpdateFailed(
-                    f"MyTPU server error after re-login: {retry_err}"
-                ) from retry_err
+                data = await self._do_fetch()
+            except ServerError as err:
+                await self._relogin_or_raise(err)
+                # Re-login succeeded — retry once with the fresh token
+                try:
+                    data = await self._do_fetch()
+                except ServerError as retry_err:
+                    raise UpdateFailed(
+                        f"MyTPU server error after re-login: {retry_err}"
+                    ) from retry_err
+        except UpdateFailed:
+            # A failed chunk (for example one slow day timing out) must not
+            # leave the backlog waiting for the next regular poll.
+            self._schedule_catch_up(BACKFILL_RETRY_DELAY_SECONDS)
+            raise
+        self._schedule_catch_up()
+        return data
+
+    def _schedule_catch_up(
+        self, delay: float = BACKFILL_CATCH_UP_DELAY_SECONDS
+    ) -> None:
+        """Refresh again soon while an interval backlog remains."""
+        if not self._backlog or self._cancel_catch_up is not None:
+            return
+
+        async def _catch_up(_now: datetime) -> None:
+            self._cancel_catch_up = None
+            await self.async_request_refresh()
+
+        self._cancel_catch_up = async_call_later(self.hass, delay, _catch_up)
+
+    async def async_shutdown(self) -> None:
+        """Cancel any pending catch-up refresh."""
+        if self._cancel_catch_up is not None:
+            self._cancel_catch_up()
+            self._cancel_catch_up = None
+        await super().async_shutdown()
 
     async def _do_fetch(self) -> dict[str, Any]:
         """Fetch data from TPU. Raises ServerError on token refresh failure."""
@@ -307,6 +356,11 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
           replaced by its hourly value and the rest of that day's hours follow,
           so the day is not counted twice after switching to hourly mode.
 
+        At most MAX_BACKFILL_DAYS_PER_REFRESH days are fetched and imported per
+        call. While days remain, a catch-up refresh is scheduled and the next
+        call continues from the day after the last one covered, so a long
+        backlog is imported in steps and never blocks setup.
+
         With only one record there is nothing earlier to rebuild the sum from,
         so that record is re-imported too, with the running sum restarted at
         zero.
@@ -363,11 +417,29 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 newest_stat_time, tz=dt_util.DEFAULT_TIME_ZONE
             ).date()
 
-            if start_date > today_local:
-                # Already up to date; nothing to do.
-                return None
+        # A previous chunk already covered everything before ``skip_to``, so
+        # continue from there. Nothing is rewound: the newest record is the end
+        # of that chunk and its sum is the one to carry on from.
+        skip_to = self._resume_from.get(statistic_id)
+        if skip_to is not None and skip_to > start_date:
+            start_date = skip_to
+            if records:
+                last_stat_time = newest_stat_time
+                cumulative_sum = float(records[-1].get("sum") or 0.0)
 
-        # Fetch intervals day-by-day from start_date through today (inclusive).
+        if start_date > today_local:
+            # Already up to date; nothing to do.
+            self._resume_from.pop(statistic_id, None)
+            self._backlog.discard(statistic_id)
+            return None
+
+        # Import at most one chunk per refresh so a long backlog neither blocks
+        # setup nor holds statistics back until the whole range is fetched.
+        end_date = min(
+            today_local, start_date + timedelta(days=MAX_BACKFILL_DAYS_PER_REFRESH - 1)
+        )
+
+        # Fetch intervals day-by-day from start_date through end_date (inclusive).
         # Stop at the first day that fails. The next refresh resumes from the
         # day of the newest recorded statistic, so importing days after a failed
         # one would move that point past it and leave the failed day missing
@@ -375,7 +447,7 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         all_readings = []
         fetch_error: MyTPUError | None = None
         current = start_date
-        while current <= today_local:
+        while current <= end_date:
             day_dt = datetime(
                 current.year,
                 current.month,
@@ -413,6 +485,20 @@ class TPUDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Report the failure like any other API error so the refresh is
             # retried, rather than treating the failed day as empty.
             raise fetch_error
+
+        if end_date < today_local:
+            remaining = (today_local - end_date).days
+            _LOGGER.info(
+                "Imported interval statistics for %s through %s; %d more day(s) to go",
+                statistic_id,
+                end_date,
+                remaining,
+            )
+            self._resume_from[statistic_id] = end_date + timedelta(days=1)
+            self._backlog.add(statistic_id)
+        else:
+            self._resume_from.pop(statistic_id, None)
+            self._backlog.discard(statistic_id)
 
         return last_imported
 

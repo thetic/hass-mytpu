@@ -66,6 +66,7 @@ Changing an option reloads the integration automatically.
 
 - MyTPU labels each reading with the _end_ of its 15-minute interval (the first reading of a day is 00:15 and the last is the next day's 00:00). Readings are grouped by the interval they cover, so the 00:15, 00:30, 00:45, and 01:00 readings make up the 00:00–01:00 hour.
 - On the first run it backfills up to 7 days, fetching one day at a time. After that it fetches from the day of the most recent statistic through today.
+- A long gap (for example after the integration was disabled for weeks) is caught up in the background, 5 days per refresh, with an INFO line in the log for each step. Setup does not wait for it. Until it finishes, the sensor shows the last reading of the most recent step, so its `last_reading_date` can be in the past.
 - The most recent hour is re-recorded on every update. An hour recorded part-way through is completed on the next update instead of staying low.
 - Home Assistant only accepts external statistics on the hour, which is why 15-minute readings are summed into hourly values rather than recorded individually.
 
@@ -79,7 +80,7 @@ Both modes write to the same statistics, so changing the option on an existing i
 - **Daily → hourly:** the last daily statistic is replaced by that day's hourly values, so the day is not counted twice. Earlier history stays daily.
 - **Hourly → daily:** the rest of the last hourly day is skipped, so that one day is under-counted.
 
-For a clean history, delete the meter's statistics in **Developer Tools** → **Statistics** before switching, and let the integration backfill. Backfill is limited to 90 days in daily mode and 7 days in hourly mode.
+For a clean history, delete the meter's statistics in **Developer Tools** → **Statistics** before switching, and let the integration backfill. The first-run backfill is limited to 90 days in daily mode and 7 days in hourly mode.
 
 ## Sensors
 

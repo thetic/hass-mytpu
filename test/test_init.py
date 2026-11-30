@@ -1,7 +1,7 @@
 """Tests for mytpu integration setup and coordinator."""
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -12,6 +12,9 @@ from homeassistant.helpers.update_coordinator import UpdateFailed
 from homeassistant.util import dt as dt_util
 
 from custom_components.mytpu import (
+    BACKFILL_CATCH_UP_DELAY_SECONDS,
+    BACKFILL_RETRY_DELAY_SECONDS,
+    MAX_BACKFILL_DAYS_PER_REFRESH,
     TPUDataUpdateCoordinator,
     _service_from_config,
     async_setup_entry,
@@ -581,6 +584,256 @@ class TestTPUDataUpdateCoordinator:
         )
         # Jan 2 never succeeded, and Jan 3 (after the failure) was never fetched.
         assert mock_client.get_daily_usage.call_count == 2
+
+    # -----------------------------------------------------------------------
+    # Chunked backfill
+    # -----------------------------------------------------------------------
+
+    async def _fetch_chunk(
+        self,
+        coordinator,
+        service,
+        *,
+        today: datetime,
+        records: list[dict],
+        daily=None,
+    ):
+        """Run one _fetch_interval_statistics call; return (result, api days, add)."""
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        days: list[int] = []
+
+        async def get_daily_usage(_service, day_dt):
+            days.append(day_dt.day)
+            if daily is not None:
+                return daily
+            return [_interval_reading(datetime(2026, 1, day_dt.day, 8, 15, tzinfo=UTC))]
+
+        coordinator.client.get_daily_usage = AsyncMock(side_effect=get_daily_usage)
+
+        with (
+            patch(
+                "custom_components.mytpu.get_last_statistics",
+                return_value={statistic_id: records},
+            ),
+            patch("custom_components.mytpu.datetime") as mock_dt,
+            patch("custom_components.mytpu.async_add_external_statistics") as mock_add,
+        ):
+            mock_dt.now.return_value = today
+            mock_dt.fromtimestamp.side_effect = datetime.fromtimestamp
+            mock_dt.side_effect = lambda *a, **kw: datetime(*a, **kw)
+
+            result = await coordinator._fetch_interval_statistics(service, "energy")
+        return result, days, mock_add
+
+    async def test_fetch_interval_long_backlog_imports_one_chunk(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A long backlog is imported a chunk at a time, not all before returning."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        last_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+        today = datetime(2026, 1, 20, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        result, days, mock_add = await self._fetch_chunk(
+            coordinator,
+            mock_power_service,
+            today=today,
+            records=[{"sum": 50.0, "start": last_ts}],
+        )
+
+        assert days == list(range(1, MAX_BACKFILL_DAYS_PER_REFRESH + 1))
+        # The chunk's statistics are written before returning.
+        mock_add.assert_called_once()
+        assert result is not None
+        assert statistic_id in coordinator._backlog
+        assert coordinator._resume_from[statistic_id] == date(
+            2026, 1, MAX_BACKFILL_DAYS_PER_REFRESH + 1
+        )
+
+    async def test_fetch_interval_next_chunk_continues_without_rewind(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """The next chunk starts after the previous one and keeps its running sum."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        coordinator._resume_from[statistic_id] = date(2026, 1, 6)
+        coordinator._backlog.add(statistic_id)
+        # Newest record is the last hour imported by the previous chunk.
+        newest_ts = datetime(2026, 1, 5, 8, 0, tzinfo=UTC).timestamp()
+        earlier_ts = datetime(2026, 1, 5, 7, 0, tzinfo=UTC).timestamp()
+        today = datetime(2026, 1, 20, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        _, days, mock_add = await self._fetch_chunk(
+            coordinator,
+            mock_power_service,
+            today=today,
+            records=[
+                {"sum": 90.0, "start": earlier_ts},
+                {"sum": 100.0, "start": newest_ts},
+            ],
+        )
+
+        assert days[0] == 6
+        # The sum continues from the newest record (100.0), not the earlier one.
+        first = mock_add.call_args.args[2][0]
+        assert first["sum"] == pytest.approx(100.3)
+
+    async def test_fetch_interval_empty_chunk_still_advances(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A chunk with no readings must not be fetched again on every refresh."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        last_ts = datetime(2026, 1, 1, 8, 0, tzinfo=UTC).timestamp()
+        today = datetime(2026, 1, 20, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+        records = [{"sum": 50.0, "start": last_ts}]
+
+        result, days, _ = await self._fetch_chunk(
+            coordinator, mock_power_service, today=today, records=records, daily=[]
+        )
+        assert result is None
+        assert days[0] == 1
+        assert coordinator._resume_from[statistic_id] == date(
+            2026, 1, MAX_BACKFILL_DAYS_PER_REFRESH + 1
+        )
+
+        # Same records (nothing was imported): the next call moves on.
+        _, days, _ = await self._fetch_chunk(
+            coordinator, mock_power_service, today=today, records=records, daily=[]
+        )
+        assert days[0] == MAX_BACKFILL_DAYS_PER_REFRESH + 1
+
+    async def test_fetch_interval_backlog_cleared_when_caught_up(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """Reaching today clears the backlog state."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        statistic_id = f"{DOMAIN}:p_mock_power_meter_energy"
+        coordinator._resume_from[statistic_id] = date(2026, 1, 18)
+        coordinator._backlog.add(statistic_id)
+        newest_ts = datetime(2026, 1, 17, 8, 0, tzinfo=UTC).timestamp()
+        today = datetime(2026, 1, 20, 12, 0, tzinfo=dt_util.DEFAULT_TIME_ZONE)
+
+        _, days, _ = await self._fetch_chunk(
+            coordinator,
+            mock_power_service,
+            today=today,
+            records=[{"sum": 10.0, "start": newest_ts}],
+        )
+
+        assert days == [18, 19, 20]
+        assert statistic_id not in coordinator._backlog
+        assert statistic_id not in coordinator._resume_from
+
+    async def test_update_schedules_catch_up_while_backlog_remains(
+        self, hass: HomeAssistant, mock_power_service, make_config_entry
+    ):
+        """A refresh that leaves a backlog schedules one follow-up refresh."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+        cancel = MagicMock()
+
+        with (
+            patch.object(coordinator, "_do_fetch", AsyncMock(return_value={})),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=cancel
+            ) as mock_later,
+        ):
+            await coordinator._async_update_data()
+            await coordinator._async_update_data()
+
+        # Already scheduled, so the second refresh doesn't add another.
+        mock_later.assert_called_once()
+        assert mock_later.call_args.args[:2] == (
+            hass,
+            BACKFILL_CATCH_UP_DELAY_SECONDS,
+        )
+
+        await coordinator.async_shutdown()
+        cancel.assert_called_once()
+
+    async def test_catch_up_callback_requests_refresh(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """The scheduled callback clears its handle and requests a refresh."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(coordinator, "_do_fetch", AsyncMock(return_value={})),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later,
+            patch.object(
+                coordinator, "async_request_refresh", AsyncMock()
+            ) as mock_refresh,
+        ):
+            await coordinator._async_update_data()
+
+            callback = mock_later.call_args.args[2]
+            assert coordinator._cancel_catch_up is not None
+
+            await callback(datetime.now(UTC))
+
+        assert coordinator._cancel_catch_up is None
+        mock_refresh.assert_awaited_once()
+
+    async def test_update_schedules_retry_after_failed_refresh(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """A failed refresh with a backlog schedules a slower retry and re-raises."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=UpdateFailed("Request to MyTPU timed out")),
+            ),
+            patch(
+                "custom_components.mytpu.async_call_later", return_value=MagicMock()
+            ) as mock_later,
+            pytest.raises(UpdateFailed),
+        ):
+            await coordinator._async_update_data()
+
+        mock_later.assert_called_once()
+        assert mock_later.call_args.args[:2] == (hass, BACKFILL_RETRY_DELAY_SECONDS)
+
+    async def test_update_auth_failure_does_not_schedule_retry(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """Auth failures are not retried by the backlog catch-up."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+        coordinator._backlog.add("mytpu:p_x_energy")
+
+        with (
+            patch.object(
+                coordinator,
+                "_do_fetch",
+                AsyncMock(side_effect=ConfigEntryAuthFailed("bad credentials")),
+            ),
+            patch("custom_components.mytpu.async_call_later") as mock_later,
+            pytest.raises(ConfigEntryAuthFailed),
+        ):
+            await coordinator._async_update_data()
+
+        mock_later.assert_not_called()
+
+    async def test_update_does_not_schedule_catch_up_without_backlog(
+        self, hass: HomeAssistant, make_config_entry
+    ):
+        """No backlog, no follow-up refresh."""
+        coordinator = TPUDataUpdateCoordinator(hass, AsyncMock(), make_config_entry())
+
+        with (
+            patch.object(coordinator, "_do_fetch", AsyncMock(return_value={})),
+            patch("custom_components.mytpu.async_call_later") as mock_later,
+        ):
+            await coordinator._async_update_data()
+
+        mock_later.assert_not_called()
 
     # -----------------------------------------------------------------------
     # _do_fetch data surfacing
@@ -1313,6 +1566,7 @@ class TestTPUDataUpdateCoordinator:
         assert statistics[0]["sum"] == 103.0
         assert statistics[1]["start"] == datetime(2026, 1, 2, 9, 0, tzinfo=UTC)
         assert statistics[1]["sum"] == 106.0
+        assert result is not None
         assert result.date == datetime(2026, 1, 2, 9, 15, tzinfo=UTC)
 
     async def test_fetch_interval_completes_partial_last_hour(
