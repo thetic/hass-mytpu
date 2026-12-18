@@ -235,9 +235,10 @@ class MyTPUAuth:
                 raise AuthError(f"Failed to fetch login page: {resp.status}")
             html = await resp.text()
 
-        # Find the main.js filename (e.g., main.16e8dec7eb52aa3d12ed.js)
+        # Find the main.js filename. Older Angular builds name it like
+        # main.16e8dec7eb52aa3d12ed.js; newer ones like main-4B2OUKCT.js.
         match = re.search(
-            r'<script[^>]*src="(main\.[a-f0-9]+\.js)"[^>]*></script>',
+            r'<script[^>]*src="(main[.-][A-Za-z0-9]+\.js)"[^>]*></script>',
             html,
         )
         if not match:
