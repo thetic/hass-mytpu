@@ -209,6 +209,20 @@ class TestMyTPUAuth:
                 token = await auth._get_oauth_basic_token(session)
                 assert token == "YWx0ZXJuYXRpdmU="
 
+    async def test_get_oauth_basic_token_esbuild_filename(self):
+        """Test extraction when main.js uses the newer Angular esbuild name."""
+        html = '<script src="main-4B2OUKCT.js" type="module"></script>'
+        js = 'Authorization:"Basic ZXNidWlsZA=="'
+
+        auth = MyTPUAuth()
+        async with aiohttp.ClientSession() as session:
+            with aioresponses() as m:
+                m.get(f"{BASE_URL}/eportal/", status=200, body=html)
+                m.get(f"{BASE_URL}/eportal/main-4B2OUKCT.js", status=200, body=js)
+
+                token = await auth._get_oauth_basic_token(session)
+                assert token == "ZXNidWlsZA=="
+
     async def test_get_oauth_basic_token_caching(self):
         """Test that Basic token is cached after first fetch."""
         html = '<script src="main.abc123.js"></script>'
